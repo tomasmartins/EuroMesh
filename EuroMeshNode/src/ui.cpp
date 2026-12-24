@@ -27,13 +27,18 @@ bool swallow   = false;   // ignore the touch that woke the screen
 bool failed    = false;   // radio error screen stays up
 
 // Home is the watch face, or the searching screen until a beacon is heard.
-lv_obj_t *scrSearch, *scrFace, *scrSignal, *scrJoin, *scrNode, *scrSettings;
+lv_obj_t *scrSearch, *scrFace, *scrSignal, *scrJoin, *scrNode, *scrSettings, *scrList;
 
 lv_obj_t *faceLink, *faceBatt, *faceTime, *faceDate, *faceGw, *faceRssi;
 lv_obj_t *searchBatt, *searchHint;
 lv_obj_t *sigRssi, *sigUnit, *sigQuality, *sigSnr, *sigSource, *sigAge, *sigButton;
 lv_obj_t *nodeState, *nodeNext, *nodeSent, *nodeId;
 lv_obj_t *setOff, *setBright, *setVib;
+lv_obj_t *listTitle, *listEmpty, *sigTitle;
+lv_obj_t *rowBtn[UI_MAX_GATEWAYS], *rowId[UI_MAX_GATEWAYS],
+         *rowVia[UI_MAX_GATEWAYS], *rowRssi[UI_MAX_GATEWAYS];
+uint32_t  rowGateway[UI_MAX_GATEWAYS];
+uint32_t  selected = 0;          // gateway shown on the Signal screen
 
 // ── Drivers ───────────────────────────────────────────────────────────────
 void flush(lv_disp_drv_t *drv, const lv_area_t *a, lv_color_t *px) {
@@ -110,6 +115,13 @@ lv_obj_t *home() { return model.beaconSeen ? scrFace : scrSearch; }
 
 void onHome(lv_event_t *)     { go(home()); }
 void onSignal(lv_event_t *)   { go(scrSignal); }
+void onList(lv_event_t *)     { go(scrList); }
+void render();
+void onRow(lv_event_t *e) {
+    selected = rowGateway[(intptr_t)lv_event_get_user_data(e)];
+    render();
+    go(scrSignal);
+}
 void onSettings(lv_event_t *) { go(scrSettings); }
 void onSignalButton(lv_event_t *) { go(model.joined ? scrNode : scrJoin); }
 
@@ -137,6 +149,16 @@ lv_obj_t *makeBattery(lv_obj_t *screen) {
     lv_obj_t *b = makeButton(screen, 80, 44, C_BG, onSettings);
     lv_obj_align(b, LV_ALIGN_TOP_RIGHT, -4, 2);
     return makeLabel(b, "--", &lv_font_montserrat_14, C_TEXT, LV_ALIGN_RIGHT_MID, -10, 0);
+}
+
+// Signal colour and word for one sender.
+uint32_t signalColor(const UiGateway &g) {
+    if (model.radioAsleep || g.ageS >= UI_IN_RANGE_S) return C_MUTED;
+    return g.rssi > -90.0f ? C_GOOD : g.rssi > -110.0f ? C_WARN : C_BAD;
+}
+const char *signalWord(const UiGateway &g) {
+    if (model.radioAsleep || g.ageS >= UI_IN_RANGE_S) return "Lost";
+    return g.rssi > -90.0f ? "Strong" : g.rssi > -110.0f ? "Fair" : "Weak";
 }
 
 lv_obj_t *makeRow(lv_obj_t *screen, const char *key, int y) {
@@ -212,13 +234,16 @@ void buildFace() {
 
     lv_obj_t *pill = makeButton(scrFace, 212, 48, C_CARD, onSignal);
     lv_obj_align(pill, LV_ALIGN_BOTTOM_MID, 0, -12);
+    lv_obj_remove_event_cb(pill, onSignal);
+    lv_obj_add_event_cb(pill, onList, LV_EVENT_CLICKED, nullptr);
     faceGw = makeLabel(pill, "", &lv_font_montserrat_14, C_TEXT, LV_ALIGN_LEFT_MID, 18, 0);
     faceRssi = makeLabel(pill, "", &lv_font_montserrat_14, C_GOOD, LV_ALIGN_RIGHT_MID, -18, 0);
 }
 
 void buildSignal() {
     scrSignal = makeScreen();
-    makeHeader(scrSignal, "Signal", onHome);
+    makeHeader(scrSignal, "Signal", onList);
+    sigTitle = lv_obj_get_child(scrSignal, lv_obj_get_child_cnt(scrSignal) - 1);
     sigRssi = makeLabel(scrSignal, "--", &lv_font_montserrat_36, C_GOOD, LV_ALIGN_TOP_LEFT, 14, 48);
     sigUnit = makeLabel(scrSignal, "dBm", &lv_font_montserrat_14, C_MUTED, LV_ALIGN_TOP_LEFT, 90, 66);
     sigQuality = makeLabel(scrSignal, "", &lv_font_montserrat_16, C_GOOD, LV_ALIGN_TOP_RIGHT, -14, 62);
@@ -228,6 +253,36 @@ void buildSignal() {
     lv_obj_t *b = makeTextButton(scrSignal, "Join network", 212, C_ACCENT, 0x001018, onSignalButton);
     lv_obj_align(b, LV_ALIGN_BOTTOM_MID, 0, -12);
     sigButton = lv_obj_get_child(b, 0);
+}
+
+void buildList() {
+    scrList = makeScreen();
+    makeHeader(scrList, "Gateways", onHome);
+    listTitle = lv_obj_get_child(scrList, lv_obj_get_child_cnt(scrList) - 1);
+
+    lv_obj_t *box = lv_obj_create(scrList);      // scrolls when the list is long
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, SCREEN, SCREEN - 50);
+    lv_obj_align(box, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_scroll_dir(box, LV_DIR_VER);
+
+    for (int i = 0; i < UI_MAX_GATEWAYS; i++) {
+        lv_obj_t *b = lv_btn_create(box);
+        lv_obj_set_size(b, 212, 44);
+        lv_obj_set_pos(b, 14, i * 50);
+        lv_obj_set_style_bg_color(b, lv_color_hex(C_CARD), 0);
+        lv_obj_set_style_radius(b, 14, 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
+        lv_obj_set_style_pad_all(b, 0, 0);
+        lv_obj_add_event_cb(b, onRow, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+        rowBtn[i]  = b;
+        rowId[i]   = makeLabel(b, "", &lv_font_montserrat_14, C_TEXT, LV_ALIGN_LEFT_MID, 14, 0);
+        rowVia[i]  = makeLabel(b, "", &lv_font_montserrat_12, C_MUTED, LV_ALIGN_LEFT_MID, 62, 0);
+        rowRssi[i] = makeLabel(b, "", &lv_font_montserrat_14, C_GOOD, LV_ALIGN_RIGHT_MID, -14, 0);
+    }
+    listEmpty = makeLabel(scrList, "None in range", &lv_font_montserrat_16, C_MUTED,
+                          LV_ALIGN_CENTER, 0, 0);
 }
 
 void buildJoin() {
@@ -298,6 +353,7 @@ void uiBegin(Adafruit_ST7789 &tft, const UiHooks &h, const UiSettings &settings)
     buildJoin();
     buildNode();
     buildSettings();
+    buildList();
 
     lv_scr_load(scrSearch);
     hooks.setBacklight(cfg.brightnessPct);
@@ -305,6 +361,13 @@ void uiBegin(Adafruit_ST7789 &tft, const UiHooks &h, const UiSettings &settings)
 
 void uiUpdate(const UiModel &m) {
     model = m;
+    render();
+}
+
+namespace {
+
+void render() {
+    const UiModel &m = model;
     char buf[32];
 
     if (lv_scr_act() == scrSearch && m.beaconSeen) lv_scr_load(scrFace);
@@ -337,29 +400,54 @@ void uiUpdate(const UiModel &m) {
         lv_label_set_text(faceDate, "No time yet");
     }
 
-    // Signal
-    uint32_t color = !m.linked ? C_MUTED
-                   : m.rssi > -90.0f ? C_GOOD : m.rssi > -110.0f ? C_WARN : C_BAD;
-    const char *quality = !m.linked ? "Lost"
-                        : m.rssi > -90.0f ? "Strong" : m.rssi > -110.0f ? "Fair" : "Weak";
+    // Watch face pill: the strongest in range
+    UiGateway best = m.gatewayCount ? m.gateways[0] : UiGateway{};
+    int inRange = 0;
+    for (int i = 0; i < m.gatewayCount; i++)
+        if (!m.radioAsleep && m.gateways[i].ageS < UI_IN_RANGE_S) inRange++;
 
-    lv_label_set_text_fmt(faceGw, "Gateway %04X", (unsigned)(m.gatewayId & 0xFFFFu));
-    snprintf(buf, sizeof(buf), "%.0f dBm", m.rssi);
+    lv_label_set_text_fmt(faceGw, "Gateway %04X", (unsigned)(best.id & 0xFFFFu));
+    if (inRange > 1) lv_label_set_text_fmt(faceGw, "%04X  +%d", (unsigned)(best.id & 0xFFFFu), inRange - 1);
+    snprintf(buf, sizeof(buf), "%.0f dBm", best.rssi);
     lv_label_set_text(faceRssi, buf);
-    setColor(faceRssi, color);
+    setColor(faceRssi, signalColor(best));
 
-    snprintf(buf, sizeof(buf), "%.0f", m.rssi);
+    // Gateway list (rows are in the model's order, in range first)
+    lv_label_set_text_fmt(listTitle, "Gateways (%d)", inRange);
+    if (inRange) lv_obj_add_flag(listEmpty, LV_OBJ_FLAG_HIDDEN);
+    else         lv_obj_clear_flag(listEmpty, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < UI_MAX_GATEWAYS; i++) {
+        if (i >= inRange) { lv_obj_add_flag(rowBtn[i], LV_OBJ_FLAG_HIDDEN); continue; }
+        const UiGateway &g = m.gateways[i];
+        lv_obj_clear_flag(rowBtn[i], LV_OBJ_FLAG_HIDDEN);
+        rowGateway[i] = g.id;
+        lv_label_set_text_fmt(rowId[i], "%04X", (unsigned)(g.id & 0xFFFFu));
+        if (g.stratum == 0)        lv_label_set_text(rowVia[i], "GPS");
+        else if (g.stratum == 255) lv_label_set_text(rowVia[i], "no time");
+        else lv_label_set_text_fmt(rowVia[i], "%u hop%s", g.stratum, g.stratum == 1 ? "" : "s");
+        snprintf(buf, sizeof(buf), "%.0f dBm", g.rssi);
+        lv_label_set_text(rowRssi[i], buf);
+        setColor(rowRssi[i], signalColor(g));
+    }
+
+    // Signal screen: the one picked from the list
+    UiGateway shown = best;
+    for (int i = 0; i < m.gatewayCount; i++)
+        if (m.gateways[i].id == selected) shown = m.gateways[i];
+
+    lv_label_set_text_fmt(sigTitle, "Gateway %04X", (unsigned)(shown.id & 0xFFFFu));
+    snprintf(buf, sizeof(buf), "%.0f", shown.rssi);
     lv_label_set_text(sigRssi, buf);
     lv_obj_align_to(sigUnit, sigRssi, LV_ALIGN_OUT_RIGHT_BOTTOM, 6, -6);
-    lv_label_set_text(sigQuality, quality);
-    setColor(sigRssi, color);
-    setColor(sigQuality, color);
-    snprintf(buf, sizeof(buf), "%.1f dB", m.snr);
+    lv_label_set_text(sigQuality, signalWord(shown));
+    setColor(sigRssi, signalColor(shown));
+    setColor(sigQuality, signalColor(shown));
+    snprintf(buf, sizeof(buf), "%.1f dB", shown.snr);
     lv_label_set_text(sigSnr, buf);
-    if (m.stratum == 0)        lv_label_set_text(sigSource, "GPS");
-    else if (m.stratum == 255) lv_label_set_text(sigSource, "Unknown");
-    else lv_label_set_text_fmt(sigSource, "%u hop%s from GPS", m.stratum, m.stratum == 1 ? "" : "s");
-    lv_label_set_text_fmt(sigAge, "%u s ago", (unsigned)m.beaconAgeS);
+    if (shown.stratum == 0)        lv_label_set_text(sigSource, "GPS");
+    else if (shown.stratum == 255) lv_label_set_text(sigSource, "Unknown");
+    else lv_label_set_text_fmt(sigSource, "%u hop%s from GPS", shown.stratum, shown.stratum == 1 ? "" : "s");
+    lv_label_set_text_fmt(sigAge, "%u s ago", (unsigned)shown.ageS);
     lv_label_set_text(sigButton, m.joined ? "My node" : "Join network");
 
     // My node
@@ -370,6 +458,8 @@ void uiUpdate(const UiModel &m) {
     lv_label_set_text_fmt(nodeSent, "%u", (unsigned)m.sentCount);
     lv_label_set_text_fmt(nodeId, "%04X", (unsigned)(m.nodeId & 0xFFFFu));
 }
+
+}  // namespace
 
 void uiShowRadioError(int code) {
     lv_obj_t *s = makeScreen();

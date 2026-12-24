@@ -8,14 +8,24 @@
 #include <stdint.h>
 #include <time.h>
 
-struct UiModel {
-    bool     beaconSeen;     // at least one beacon since boot
-    bool     linked;         // last beacon is recent
-    bool     radioAsleep;    // parked because the battery is critical
+constexpr int      UI_MAX_GATEWAYS = 8;
+constexpr uint32_t UI_IN_RANGE_S   = 150;   // 2.5 beacon periods (60 s)
+
+// One beacon sender. Relays beacon too, and the frame does not tell them apart.
+struct UiGateway {
+    uint32_t id;
     float    rssi, snr;
     uint8_t  stratum;        // 0 = GPS, 255 = unknown
-    uint32_t gatewayId;
-    uint32_t beaconAgeS;
+    uint32_t ageS;           // since its last beacon
+};
+
+struct UiModel {
+    bool     beaconSeen;     // at least one beacon since boot
+    bool     linked;         // something is in range
+    bool     radioAsleep;    // parked because the battery is critical
+    // Those in range first, strongest first; then the ones that went quiet.
+    UiGateway gateways[UI_MAX_GATEWAYS];
+    int      gatewayCount;
     time_t   utc;            // 0 = not synchronised
     int      batteryPct;     // -1 = unknown
     bool     charging;

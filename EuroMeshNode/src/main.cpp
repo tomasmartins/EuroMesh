@@ -142,6 +142,32 @@ struct BeaconInfo {
 };
 static BeaconInfo last = {};
 
+// Every sender heard, so the watch can list what is in range.
+struct Heard {
+    uint32_t id;
+    float    rssi, snr;
+    uint8_t  stratum;
+    uint32_t atMs;
+};
+static Heard heard[UI_MAX_GATEWAYS];
+static int   heardCount = 0;
+
+static void rememberSender(const BeaconInfo &b) {
+    int slot = 0;
+    while (slot < heardCount && heard[slot].id != b.src_id) slot++;
+    if (slot == heardCount) {
+        if (heardCount < UI_MAX_GATEWAYS) {
+            heardCount++;
+        } else {                        // full: replace the longest silent one
+            uint32_t now = millis();
+            slot = 0;
+            for (int i = 1; i < heardCount; i++)
+                if (now - heard[i].atMs > now - heard[slot].atMs) slot = i;
+        }
+    }
+    heard[slot] = {b.src_id, b.rssi, b.snr, b.stratum, (uint32_t)millis()};
+}
+
 // ── Little-endian read helpers ────────────────────────────────────────────
 static inline uint32_t u32le(const uint8_t *b) {
     return (uint32_t)b[0] | ((uint32_t)b[1]<<8)
@@ -466,6 +492,7 @@ static void handlePacket() {
     }
 
     last         = b;
+    rememberSender(b);
     lastBeaconMs = millis();
     beaconSeen   = true;
     if (b.utc_ms > 0) {
@@ -595,8 +622,6 @@ void setup() {
 }
 
 // ── Glue between the radio state and the UI ───────────────────────────────
-static constexpr uint32_t LINK_TIMEOUT_MS = 150000U;  // 2.5 beacon periods (60 s)
-
 static int  batteryPct = -1;
 static bool charging   = false;
 
@@ -604,14 +629,25 @@ static void publishUi() {
     uint32_t now = millis();
     UiModel m = {};
     m.beaconSeen  = beaconSeen;
-    m.linked      = beaconSeen && (now - lastBeaconMs) < LINK_TIMEOUT_MS
-                    && radioMode != RadioMode::SLEEP;
     m.radioAsleep = radioMode == RadioMode::SLEEP;
-    m.rssi        = last.rssi;
-    m.snr         = last.snr;
-    m.stratum     = last.stratum;
-    m.gatewayId   = last.src_id;
-    m.beaconAgeS  = (now - lastBeaconMs) / 1000U;
+
+    for (int i = 0; i < heardCount; i++) {
+        UiGateway g = {heard[i].id, heard[i].rssi, heard[i].snr, heard[i].stratum,
+                       (now - heard[i].atMs) / 1000U};
+        // Insertion sort: in range by signal, then quiet ones by age.
+        int at = m.gatewayCount++;
+        while (at > 0) {
+            const UiGateway &o = m.gateways[at - 1];
+            bool gIn = g.ageS < UI_IN_RANGE_S, oIn = o.ageS < UI_IN_RANGE_S;
+            bool before = gIn != oIn ? gIn : gIn ? g.rssi > o.rssi : g.ageS < o.ageS;
+            if (!before) break;
+            m.gateways[at] = o;
+            at--;
+        }
+        m.gateways[at] = g;
+    }
+    m.linked = m.gatewayCount > 0 && m.gateways[0].ageS < UI_IN_RANGE_S
+               && !m.radioAsleep;
     m.utc         = utcBaseMs > 0 ? (time_t)((utcBaseMs + (now - milliBase)) / 1000ULL) : 0;
     m.batteryPct  = batteryPct;
     m.charging    = charging;
