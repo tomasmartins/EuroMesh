@@ -1,3 +1,5 @@
+#include <stddef.h>
+
 #include "frame_queue.h"
 
 /* Slot index ranges per priority */

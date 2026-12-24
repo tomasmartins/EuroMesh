@@ -1,12 +1,16 @@
 /*
- * EuroMeshNode — Beacon RX + test DATA TX
+ * EuroMeshNode — Beacon RX, registration and telemetry
  * Hardware : LILYGO T-Watch-S3  (ESP32-S3 + SX1262 LoRa + ST7789 LCD + AXP2101)
  *
  * What it does
  * ────────────
  * • Listens continuously for EuroMesh beacon frames from any gateway.
- * • Every TX_INTERVAL_S seconds sends a short DATA frame (broadcast).
- *   The gateway prints the payload when it receives it.
+ * • Transmits nothing until the user taps JOIN.  It then registers with the
+ *   strongest gateway (node_reg.h) and, while registered, sends telemetry as
+ *   a broadcast DATA frame every TX_INTERVAL_S seconds.
+ * • Encrypted chat (read, canned replies) and remote commands (node_app.h).
+ *   Tap the status area to switch to CHAT.  The key is set over USB serial:
+ *   "KEY <64 hex>", "KEYCLEAR", "KEYID".
  *
  * Radio parameters — must match EuroMeshGateway exactly:
  *   869.525 MHz · SF7 · BW 125 kHz · CR 4/5 · 8-symbol preamble
@@ -26,6 +30,16 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <XPowersLib.h>
+#include <Preferences.h>
+#include <esp_system.h>
+
+#include "emesh_airtime.h"
+#include "emesh_frame.h"
+#include "emesh_node_caps.h"
+#include "emesh_packet_types.h"
+#include "emesh_telemetry.h"
+#include "node_app.h"
+#include "node_reg.h"
 
 // ── Display pins ──────────────────────────────────────────────────────────
 #define TFT_SCLK   18
@@ -66,25 +80,16 @@ static constexpr int8_t   TX_POWER_DBM  = 14;
 static constexpr float    CURRENT_LIMIT_MA = 140.0f;
 
 // ── TX behaviour ──────────────────────────────────────────────────────────
-// Send a test DATA packet this often (seconds after last TX / startup).
+// Send telemetry this often while registered (seconds).  The SET_INTERVAL
+// command changes it until the next reboot.
 static constexpr uint32_t TX_INTERVAL_S = 30U;
 
-// ── EuroMesh wire constants ───────────────────────────────────────────────
-#define EMESH_TYPE_BEACON       0x01U
-#define EMESH_TYPE_DATA         0x04U
-#define EMESH_HEADER_SIZE       16U
+// ── Beacon payload (EuroMeshGateway/src/beacon_packet.h) ──────────────────
 #define BEACON_PAYLOAD_MIN      16U
 #define BEACON_PAYLOAD_FULL     24U
-#define EMESH_DEST_BROADCAST    0xFFFFFFFFUL
-#define EMESH_FLAG_BROADCAST    0x20U
-
-// ── Telemetry op: class=0x01 (TELEMETRY), cmd=0x01 → op LE = [0x01, 0x01] ──
-#define TELEM_OP_CMD            0x01U
-#define TELEM_OP_CLASS          0x01U
-#define TELEM_PAYLOAD_SIZE      5U
-#define TELEM_FLAG_BATT         0x01U
-#define TELEM_FLAG_CHARGING     0x02U
-#define TELEM_FLAG_TEMP         0x04U
+#define BEACON_SYNC_UTC_VALID   0x01U
+#define BEACON_NET_REG_OPEN     0x01U
+#define BEACON_TELEM_UPTIME     0x08U
 
 // ── RGB565 palette ────────────────────────────────────────────────────────
 #define CLR_BG      0x0010U   // very dark blue
@@ -119,12 +124,24 @@ static uint32_t lastTxMs      = 0;
 static bool     beaconSeen    = false;
 static uint64_t utcBaseMs     = 0;   // UTC epoch ms at last beacon sync
 static uint32_t milliBase     = 0;   // millis() at last beacon sync
-static uint16_t txSeq         = 0;
+static uint16_t txSeq         = 0;   // shared by all frames we send
+static uint16_t telemSeq      = 0;   // seq of the last telemetry frame
 static uint32_t txCount       = 0;
 static uint16_t rxSeq         = 0;  // seq of last received beacon
 static uint8_t  lowBattHits   = 0;  // debounce for low-battery sleep
-static bool     subscribed    = false;
+static node_reg_t     reg;             // TX stays locked until JOIN
+static emesh_bucket_t airtime;         // duty-cycle budget, all TX
 static uint32_t lastTouchMs   = 0;
+static bool     touchWasDown  = false;
+static uint32_t txIntervalS   = TX_INTERVAL_S;
+static node_app_t  app;
+static Preferences prefs;              // namespace "emesh"
+static uint32_t unread        = 0;
+static uint8_t  buzzLeft      = 0;
+static uint32_t buzzNextMs    = 0;
+
+enum class View { STATUS, CHAT, REPLY };
+static View view = View::STATUS;
 static bool     hapticOk      = false;
 static bool     touchOk       = false;
 static volatile bool txDoneFlag = false;
@@ -140,6 +157,16 @@ struct Rect {
 };
 
 static constexpr Rect SUBSCRIBE_BTN = {170, 214, 64, 22};
+static constexpr Rect STATUS_AREA   = {0, 31, 240, 179};
+static constexpr Rect BACK_BTN      = {6, 214, 108, 22};
+static constexpr Rect REPLY_BTN     = {126, 214, 108, 22};
+
+static const char *const REPLIES[6] = {
+    "OK", "Yes", "No", "On my way", "Call me", "Need help"
+};
+static Rect replyRect(int i) {
+    return {(int16_t)(4 + (i % 2) * 120), (int16_t)(33 + (i / 2) * 58), 112, 54};
+}
 
 struct BeaconInfo {
     uint32_t src_id;
@@ -164,13 +191,6 @@ static inline uint64_t u64le(const uint8_t *b) {
          | ((uint64_t)b[4]<<32)  | ((uint64_t)b[5]<<40)
          | ((uint64_t)b[6]<<48)  | ((uint64_t)b[7]<<56);
 }
-static inline void put_u16le(uint8_t *b, uint16_t v) {
-    b[0] = (uint8_t)(v);  b[1] = (uint8_t)(v>>8);
-}
-static inline void put_u32le(uint8_t *b, uint32_t v) {
-    b[0]=(uint8_t)v; b[1]=(uint8_t)(v>>8);
-    b[2]=(uint8_t)(v>>16); b[3]=(uint8_t)(v>>24);
-}
 
 // ── Display ───────────────────────────────────────────────────────────────
 static void drawHeader() {
@@ -191,6 +211,13 @@ static void drawHeader() {
     } else {
         tft.setCursor(6, 10); tft.print("EuroMesh Node (no UTC)");
     }
+    if (unread > 0) {
+        char newBuf[16];
+        snprintf(newBuf, sizeof(newBuf), "%u new", (unsigned)unread);
+        tft.setTextColor(CLR_YELLOW);
+        tft.setCursor(150, 17); tft.print(newBuf);
+        tft.setTextColor(CLR_TEXT);
+    }
 
     if (!pmuOk) return;
     bool    chg  = pmu.isCharging();
@@ -207,6 +234,7 @@ static void drawHeader() {
 }
 
 static void drawStatus() {
+    if (view != View::STATUS) return;
     tft.fillRect(0, 31, 240, 180, CLR_BG);
 
     if (!beaconSeen) {
@@ -250,7 +278,7 @@ static void drawStatus() {
     tft.setTextSize(2);
     tft.setTextColor(b.stratum == 0 ? CLR_GREEN : CLR_TEXT, CLR_BG);
     if (b.stratum == 255) snprintf(buf, sizeof(buf), "?");
-    else snprintf(buf, sizeof(buf), "%u%s", b.stratum, b.stratum==0?" GPS":"");
+    else snprintf(buf, sizeof(buf), "%u%s", b.stratum, b.stratum==0?" root":"");
     tft.setCursor(70, y); tft.print(buf);
     y += 22;
 
@@ -290,31 +318,109 @@ static void drawStatus() {
     tft.setCursor(4, y); tft.print(buf);
 }
 
+static void drawButton(const Rect &r, const char *label, uint16_t bg) {
+    tft.drawRoundRect(r.x, r.y, r.w, r.h, 4, CLR_GREEN);
+    tft.setTextSize(1); tft.setTextColor(CLR_GREEN, bg);
+    tft.setCursor(r.x + (r.w - (int16_t)strlen(label) * 6) / 2,
+                  r.y + (r.h - 8) / 2);
+    tft.print(label);
+}
+
+static const char *outText() {
+    switch (app.out) {
+    case NODE_APP_OUT_SENDING:   return "Reply: sending";
+    case NODE_APP_OUT_DELIVERED: return "Reply: delivered";
+    case NODE_APP_OUT_SENT:      return "Reply: sent to all";
+    case NODE_APP_OUT_FAILED:    return "Reply: failed";
+    case NODE_APP_OUT_REJECTED:  return "Reply: failed (rejected)";
+    default:                     return "";
+    }
+}
+
+static void drawChat() {
+    tft.fillRect(0, 31, 240, 179, CLR_BG);
+    tft.setTextSize(1); tft.setTextColor(CLR_TEXT, CLR_BG);
+
+    if (!app.have_key) {
+        tft.setCursor(72, 100); tft.print("No key (use USB)");
+        return;
+    }
+    if (app.hist_count == 0) {
+        tft.setCursor(84, 100); tft.print("No messages");
+    }
+    // Newest five, oldest at the top, each on up to two lines of 40.
+    int16_t y = 36;
+    for (int i = 4; i >= 0; i--) {
+        const node_app_msg_t *m = node_app_message(&app, (unsigned)i);
+        if (m == nullptr) continue;
+        char line[96];
+        char when[8] = "--:--";
+        if (m->utc_s != 0) {
+            snprintf(when, sizeof(when), "%02u:%02u",
+                     (unsigned)(m->utc_s / 3600u % 24u),
+                     (unsigned)(m->utc_s / 60u % 60u));
+        }
+        char frag[10] = "";
+        if (m->frag_count > 1) {
+            snprintf(frag, sizeof(frag), "(%u/%u) ",
+                     m->frag_idx + 1u, (unsigned)m->frag_count);
+        }
+        snprintf(line, sizeof(line), "%s %04X %s%s", when,
+                 (unsigned)(m->from & 0xFFFFu), frag, m->text);
+        char part[41];
+        snprintf(part, sizeof(part), "%.40s", line);
+        tft.setCursor(0, y); tft.print(part);
+        if (strlen(line) > 40) {
+            snprintf(part, sizeof(part), "%.40s", line + 40);
+            tft.setCursor(0, y + 10); tft.print(part);
+        }
+        y += 30;
+    }
+    tft.setTextColor(CLR_YELLOW, CLR_BG);
+    tft.setCursor(4, 196); tft.print(outText());
+}
+
+static void drawReply() {
+    tft.fillRect(0, 31, 240, 179, CLR_BG);
+    for (int i = 0; i < 6; i++) drawButton(replyRect(i), REPLIES[i], CLR_BG);
+}
+
 static void drawTxBar() {
-    // Bottom 30 px: TX status bar
+    if (view != View::STATUS) {
+        tft.fillRect(0, 210, 240, 30, CLR_TX_HDR);
+        drawButton(BACK_BTN, "BACK", CLR_TX_HDR);
+        if (view == View::CHAT) drawButton(REPLY_BTN, "REPLY", CLR_TX_HDR);
+        return;
+    }
+    // Bottom 30 px: registration and TX status bar
     tft.fillRect(0, 210, 240, 30, CLR_TX_HDR);
     tft.setTextSize(1); tft.setTextColor(CLR_YELLOW, CLR_TX_HDR);
     char buf[42];
-    uint32_t age = txCount > 0 ? (millis() - lastTxMs)/1000u : 0;
-    if (!subscribed) {
-        snprintf(buf, sizeof(buf), "TX LOCKED");
-    } else if (txCount == 0) {
-        snprintf(buf, sizeof(buf), "TX: waiting (in %us)",
-                 TX_INTERVAL_S - (millis()/1000u % TX_INTERVAL_S));
-    } else {
-        snprintf(buf, sizeof(buf), "TX seq#%u  %us ago  (total %u)",
-                 txSeq, age, (unsigned)txCount);
-    }
-    tft.setCursor(4, 218); tft.print(buf);
 
-    // Touch button shown only while unsubscribed
-    if (!subscribed) {
-        tft.drawRoundRect(SUBSCRIBE_BTN.x, SUBSCRIBE_BTN.y,
-                          SUBSCRIBE_BTN.w, SUBSCRIBE_BTN.h, 4, CLR_GREEN);
-        tft.setTextColor(CLR_GREEN, CLR_TX_HDR);
-        tft.setCursor(SUBSCRIBE_BTN.x + 15, SUBSCRIBE_BTN.y + 7);
-        tft.print("JOIN");
+    if (node_reg_is_registered(&reg)) {
+        snprintf(buf, sizeof(buf), "JOINED 0x%08X", (unsigned)reg.parent_id);
+        tft.setCursor(4, 214); tft.print(buf);
+        if (txCount == 0) {
+            snprintf(buf, sizeof(buf), "TX: waiting");
+        } else {
+            snprintf(buf, sizeof(buf), "TX seq#%u  %us ago  (total %u)",
+                     telemSeq, (unsigned)((millis() - lastTxMs)/1000u),
+                     (unsigned)txCount);
+        }
+        tft.setCursor(4, 227); tft.print(buf);
+        return;                                 // no button once joined
     }
+
+    bool idle  = reg.state == NODE_REG_IDLE;
+    bool heard = beaconSeen && (millis() - lastBeaconMs) < NODE_REG_LOST_MS;
+    tft.setCursor(4, 218);
+    tft.print(idle ? "TX LOCKED" : heard ? "Waiting for gateway" : "NO GATEWAY");
+
+    tft.drawRoundRect(SUBSCRIBE_BTN.x, SUBSCRIBE_BTN.y,
+                      SUBSCRIBE_BTN.w, SUBSCRIBE_BTN.h, 4, CLR_GREEN);
+    tft.setTextColor(CLR_GREEN, CLR_TX_HDR);
+    tft.setCursor(SUBSCRIBE_BTN.x + (idle ? 15 : 11), SUBSCRIBE_BTN.y + 7);
+    tft.print(idle ? "JOIN" : "JOINING");
 }
 
 static bool insideRect(uint16_t x, uint16_t y, const Rect &r) {
@@ -362,6 +468,16 @@ static void hapticPulse() {
     if (!hapticOk) return;
     // GO register: 1 starts playback of configured waveform.
     i2cWriteReg(Wire, DRV2605_I2C_ADDR, 0x0C, 0x01);
+}
+
+static void showView(View v) {
+    view = v;
+    if (v == View::CHAT) unread = 0;
+    drawHeader();
+    if (v == View::STATUS)    drawStatus();
+    else if (v == View::CHAT) drawChat();
+    else                      drawReply();
+    drawTxBar();
 }
 
 static TouchPoint readTouchPoint() {
@@ -448,50 +564,19 @@ static bool recoverRadio(const char *reason) {
     return startReceiveSafe();
 }
 
-// ── Build and transmit a telemetry DATA frame ─────────────────────────────
-static void sendTelemetryPacket() {
-    // ── Read sensors ────────────────────────────────────────────────────
-    uint8_t  tflags   = 0U;
-    uint16_t batt_mv  = 0U;
-    int16_t  temp_cd  = 0;
+// ── Transmit one frame, then return to RX ─────────────────────────────────
+// The only place that keys the radio.  SUBSCRIPTION always goes out but is
+// charged to the airtime budget; everything else needs budget.
+static bool sendFrame(const uint8_t *frame, uint8_t total) {
+    if (radioMode == RadioMode::SLEEP) return false;
 
-    if (pmuOk) {
-        batt_mv  = (uint16_t)pmu.getBattVoltage();  // already in mV
-        tflags  |= TELEM_FLAG_BATT;
-        if (pmu.isCharging()) tflags |= TELEM_FLAG_CHARGING;
+    uint32_t us = emesh_airtime_us(total);
+    if (frame[0] == EMESH_PACKET_TYPE_SUBSCRIPTION) {
+        emesh_bucket_charge(&airtime, us, millis());
+    } else if (!emesh_bucket_try(&airtime, us, millis())) {
+        Serial.println("[TX] airtime budget exhausted — not sent");
+        return false;
     }
-
-    // ESP32-S3 internal die temperature (rough; ~10-30°C above ambient)
-    float die_c = temperatureRead();
-    if (!isnan(die_c)) {
-        temp_cd  = (int16_t)(die_c * 100.0f);
-        tflags  |= TELEM_FLAG_TEMP;
-    }
-
-    // ── Build 5-byte telemetry payload ───────────────────────────────
-    uint8_t payload[TELEM_PAYLOAD_SIZE];
-    payload[0] = tflags;
-    payload[1] = (uint8_t)(batt_mv);
-    payload[2] = (uint8_t)(batt_mv >> 8);
-    payload[3] = (uint8_t)((uint16_t)temp_cd);
-    payload[4] = (uint8_t)((uint16_t)temp_cd >> 8);
-
-    // ── Build the 16-byte EuroMesh header ────────────────────────────
-    uint8_t  frame[EMESH_HEADER_SIZE + TELEM_PAYLOAD_SIZE];
-    memset(frame, 0, sizeof(frame));
-
-    frame[0]  = EMESH_TYPE_DATA;
-    frame[1]  = EMESH_FLAG_BROADCAST;
-    frame[2]  = 7;
-    put_u32le(frame + 3,  NODE_ID);
-    put_u32le(frame + 7,  EMESH_DEST_BROADCAST);
-    put_u16le(frame + 11, ++txSeq);
-    frame[13] = TELEM_OP_CMD;    // op low byte  (command)
-    frame[14] = TELEM_OP_CLASS;  // op high byte (class = TELEMETRY)
-    frame[15] = TELEM_PAYLOAD_SIZE;
-    memcpy(frame + EMESH_HEADER_SIZE, payload, TELEM_PAYLOAD_SIZE);
-
-    uint8_t total = EMESH_HEADER_SIZE + TELEM_PAYLOAD_SIZE;
 
     // ── Stop RX, transmit, restart RX ──────────────────────────────────
     radioMode = RadioMode::TX;
@@ -518,25 +603,245 @@ static void sendTelemetryPacket() {
         }
     }
 
-    lastTxMs = millis();
-    txCount++;
-
-    if (err == RADIOLIB_ERR_NONE) {
-        delay(2); // let SX1262 settle between TX and RX mode switches
-        // Re-enter continuous RX after successful TX
-        if (!startReceiveSafe()) {
-            (void)recoverRadio("startReceive after TX");
-        }
-        Serial.printf("[TX] TELEMETRY src=0x%08X  seq=%u"
-                      "  batt=%u mV  temp=%.2f C\n",
-                      (unsigned)NODE_ID, txSeq,
-                      batt_mv, (double)temp_cd / 100.0);
-    } else {
+    if (err != RADIOLIB_ERR_NONE) {
         Serial.printf("[TX] ERROR %d\n", err);
         (void)recoverRadio("TX error");
+        return false;
+    }
+
+    delay(2); // let SX1262 settle between TX and RX mode switches
+    // Re-enter continuous RX after successful TX
+    if (!startReceiveSafe()) {
+        (void)recoverRadio("startReceive after TX");
+    }
+    return true;
+}
+
+static void readSensors(emesh_telemetry_t &t) {
+    if (pmuOk) {
+        t.batt_mv  = (uint16_t)pmu.getBattVoltage();  // already in mV
+        t.flags   |= EMESH_TELEM_FLAG_BATT;
+        if (pmu.isCharging()) t.flags |= EMESH_TELEM_FLAG_CHARGING;
+    }
+
+    // ESP32-S3 internal die temperature (rough; ~10-30°C above ambient)
+    float die_c = temperatureRead();
+    if (!isnan(die_c)) {
+        t.temp_cdeg  = (int16_t)(die_c * 100.0f);
+        t.flags     |= EMESH_TELEM_FLAG_TEMP;
+    }
+}
+
+// ── Build and transmit a telemetry DATA frame ─────────────────────────────
+static void sendTelemetryPacket() {
+    // ── Read sensors ────────────────────────────────────────────────────
+    emesh_telemetry_t t = {};
+
+    readSensors(t);
+
+    // ── Header + 5-byte telemetry payload ────────────────────────────
+    uint8_t frame[EMESH_FRAME_HEADER_SIZE + EMESH_TELEM_PAYLOAD_SIZE];
+    emesh_frame_header_t hdr = {};
+    hdr.type    = EMESH_PACKET_TYPE_DATA;
+    hdr.flags   = EMESH_FRAME_FLAG_BROADCAST;
+    hdr.ttl     = EMESH_FRAME_DEFAULT_TTL;
+    hdr.src_id  = NODE_ID;
+    hdr.dest_id = EMESH_DEST_BROADCAST;
+    hdr.seq     = ++txSeq;
+    hdr.op      = EMESH_OP_TELEMETRY_NODE;
+    hdr.length  = EMESH_TELEM_PAYLOAD_SIZE;
+    emesh_frame_encode_header(&hdr, frame);
+    emesh_telemetry_encode(&t, frame + EMESH_FRAME_HEADER_SIZE);
+
+    lastTxMs = millis();
+    if (sendFrame(frame, (uint8_t)sizeof(frame))) {
+        telemSeq = hdr.seq;
+        txCount++;
+        Serial.printf("[TX] TELEMETRY src=0x%08X  seq=%u"
+                      "  batt=%u mV  temp=%.2f C\n",
+                      (unsigned)NODE_ID, telemSeq,
+                      t.batt_mv, (double)t.temp_cdeg / 100.0);
     }
 
     drawTxBar();
+}
+
+// True if a frame of len bytes starting now stays clear of the beacon window.
+static bool clearOfBeacons(uint8_t len) {
+    if (utcBaseMs == 0) return true;           // no valid UTC: no restriction
+    uint64_t utc = utcBaseMs + (uint64_t)(uint32_t)(millis() - milliBase);
+    return emesh_phase_ok(utc, emesh_airtime_us(len));
+}
+
+// ── Chat and command glue (node_app.h) ────────────────────────────────────
+static uint64_t utcNowMs() {
+    if (utcBaseMs == 0) return 0;
+    return utcBaseMs + (uint64_t)(uint32_t)(millis() - milliBase);
+}
+
+static bool appSend(void *, const uint8_t *frame, uint8_t len, bool reply) {
+    if (reply) {
+        delay(40);                       // let the other radio get back to RX
+    } else if (node_reg_busy(&reg) || !clearOfBeacons(len)) {
+        return false;
+    }
+    return sendFrame(frame, len);
+}
+static bool appCanTx(void *) {
+    return node_reg_is_registered(&reg) && radioMode != RadioMode::SLEEP;
+}
+static uint64_t appUtcMs(void *)   { return utcNowMs(); }
+static uint32_t appRandom(void *)  { return esp_random(); }
+static uint16_t appNextSeq(void *) { return ++txSeq; }
+static bool appNvsGet(void *, const char *name, uint32_t *v) {
+    if (!prefs.isKey(name)) return false;
+    *v = prefs.getUInt(name, 0);
+    return true;
+}
+static bool appNvsPut(void *, const char *name, uint32_t v) {
+    return prefs.putUInt(name, v) == sizeof(v);
+}
+static void appBuzz(void *) {
+    buzzLeft   = 5;
+    buzzNextMs = millis();
+}
+static void appSetInterval(void *, uint16_t seconds) {
+    txIntervalS = seconds;
+    Serial.printf("[CMD] telemetry interval %u s\n", (unsigned)seconds);
+}
+static void appGetStatus(void *, emesh_telemetry_t *t, uint32_t *uptime_s) {
+    readSensors(*t);
+    *uptime_s = millis() / 1000u;
+}
+
+static const node_app_ops_t APP_OPS = {
+    appSend, appCanTx, appUtcMs, appRandom, appNextSeq, appNvsGet, appNvsPut,
+    appBuzz, appSetInterval, appGetStatus
+};
+
+// ── Key over USB serial.  The key itself is never echoed. ─────────────────
+static void handleSerialLine(const char *line) {
+    uint8_t key[32];
+
+    if (strncmp(line, "KEY ", 4) == 0) {
+        if (!emesh_key_parse_hex(line + 4, key)) {
+            Serial.println("[KEY] rejected: need 64 hex characters");
+        } else if (prefs.putBytes("key", key, sizeof(key)) != sizeof(key)) {
+            Serial.println("[KEY] NVS write failed");
+        } else {
+            node_app_set_key(&app, key);
+            Serial.println("[KEY] stored");
+        }
+    } else if (strcmp(line, "KEYCLEAR") == 0) {
+        prefs.remove("key");
+        node_app_set_key(&app, nullptr);
+        Serial.println("[KEY] cleared");
+    } else if (strcmp(line, "KEYID") == 0) {
+        if (!app.have_key) {
+            Serial.println("[KEY] none");
+        } else {
+            uint8_t id[4];
+            emesh_key_fingerprint(app.key, id);
+            Serial.printf("[KEY] id %02x%02x%02x%02x\n",
+                          id[0], id[1], id[2], id[3]);
+        }
+    } else {
+        return;
+    }
+    memset(key, 0, sizeof(key));
+    if (view == View::CHAT) drawChat();
+}
+
+static void pollSerial() {
+    static char    line[81];
+    static uint8_t n = 0;
+    static bool    overflow = false;
+
+    while (Serial.available() > 0) {
+        int c = Serial.read();
+        if (c == '\r' || c == '\n') {
+            line[n] = '\0';
+            if (!overflow && n > 0) handleSerialLine(line);
+            memset(line, 0, sizeof(line));
+            n = 0;
+            overflow = false;
+        } else if (n < sizeof(line) - 1) {
+            line[n++] = (char)c;
+        } else {
+            overflow = true;
+        }
+    }
+}
+
+// ── Received beacon ───────────────────────────────────────────────────────
+static void handleBeacon(const emesh_frame_header_t &hdr, const uint8_t *p,
+                         float rssi, float snr) {
+    if (hdr.length < BEACON_PAYLOAD_MIN || p[0] != EMESH_PACKET_TYPE_BEACON) {
+        Serial.printf("[RX] malformed beacon (length=%u) — ignored\n", hdr.length);
+        return;
+    }
+
+    BeaconInfo b = {};
+    b.src_id   = hdr.src_id;
+    b.rssi     = rssi;
+    b.snr      = snr;
+    b.utc_ms   = (p[1] & BEACON_SYNC_UTC_VALID) ? u64le(p + 2) : 0ULL;
+    b.stratum  = p[14];
+    b.reg_open = (p[15] & BEACON_NET_REG_OPEN) != 0u;
+    rxSeq      = hdr.seq;
+
+    bool hasUptime = false;
+    if (hdr.length >= BEACON_PAYLOAD_FULL) {
+        b.has_telem  = true;
+        b.tx_power   = (int8_t)p[17];
+        b.node_count = p[19];
+        b.uptime_s   = u32le(p + 20);
+        hasUptime    = (p[16] & BEACON_TELEM_UPTIME) != 0u;
+    }
+
+    last         = b;
+    lastBeaconMs = millis();
+    beaconSeen   = true;
+    if (b.utc_ms > 0) {
+        utcBaseMs = b.utc_ms;
+        milliBase = lastBeaconMs;
+    }
+
+    float clamped = rssi < -127.0f ? -127.0f : rssi > 127.0f ? 127.0f : rssi;
+    node_reg_on_beacon(&reg, b.src_id, (int8_t)clamped, b.stratum, b.reg_open,
+                       b.uptime_s, hasUptime, lastBeaconMs, esp_random());
+
+    Serial.printf("[BEACON] src=0x%08X  rssi=%.1fdBm  snr=%.1fdB"
+                  "  stratum=%u  reg=%s\n",
+                  (unsigned)b.src_id, rssi, snr, b.stratum,
+                  b.reg_open ? "open" : "closed");
+    if (b.has_telem)
+        Serial.printf("         txPwr=%ddBm  nodes=%u  uptime=%us\n",
+                      (int)b.tx_power, b.node_count, (unsigned)b.uptime_s);
+
+    drawHeader();
+    drawStatus();
+    drawTxBar();
+}
+
+// ── Received registration response ────────────────────────────────────────
+static void handleRegResponse(const emesh_frame_header_t &hdr,
+                              const uint8_t *payload) {
+    bool wasJoined = node_reg_is_registered(&reg);
+    node_reg_event_t ev = node_reg_on_response(&reg, &hdr, payload, hdr.length,
+                                               millis());
+    if (ev == NODE_REG_EV_JOINED) {
+        Serial.printf("[REG] Registered with 0x%08X\n", (unsigned)hdr.src_id);
+        if (!wasJoined) {
+            lastTxMs = millis();  // start the telemetry interval from here
+            hapticPulse();
+        }
+        drawTxBar();
+    } else if (ev == NODE_REG_EV_REFUSED) {
+        Serial.printf("[REG] Refused by 0x%08X (status %u)\n",
+                      (unsigned)hdr.src_id, payload[1]);
+        drawTxBar();
+    }
 }
 
 // ── Process a received packet ─────────────────────────────────────────────
@@ -561,64 +866,82 @@ static void handlePacket() {
         return;
     }
 
+    if (len < EMESH_FRAME_HEADER_SIZE) {
+        Serial.printf("[RX] too short (%u) — ignored\n", (unsigned)len);
+        return;
+    }
+    emesh_frame_header_t hdr;
+    emesh_frame_decode_header(buf, &hdr);
+
     // Print raw frame summary for all received frames
     Serial.printf("[RX] len=%u  rssi=%.1fdBm  snr=%.1fdB  type=0x%02X  "
-                  "src=0x%02X%02X%02X%02X  flags=0x%02X\n",
-                  (unsigned)len, rssi, snr, buf[0],
-                  buf[6], buf[5], buf[4], buf[3], buf[1]);
+                  "src=0x%08X  flags=0x%02X\n",
+                  (unsigned)len, rssi, snr, hdr.type,
+                  (unsigned)hdr.src_id, hdr.flags);
 
-    if (len < EMESH_HEADER_SIZE + BEACON_PAYLOAD_MIN) {
-        Serial.printf("[RX] too short for beacon (%u < %u) — ignored\n",
-                      (unsigned)len,
-                      (unsigned)(EMESH_HEADER_SIZE + BEACON_PAYLOAD_MIN));
-        return;
-    }
-    if (buf[0] != EMESH_TYPE_BEACON) {
-        Serial.printf("[RX] not a beacon (type=0x%02X) — ignored\n", buf[0]);
+    if (hdr.length > len - EMESH_FRAME_HEADER_SIZE) {
+        Serial.printf("[RX] truncated (length=%u) — ignored\n", hdr.length);
         return;
     }
 
-    const uint8_t *p = buf + EMESH_HEADER_SIZE;
-    if (p[0] != EMESH_TYPE_BEACON) {
-        Serial.printf("[RX] beacon payload type mismatch (p[0]=0x%02X) — ignored\n", p[0]);
+    const uint8_t *payload = buf + EMESH_FRAME_HEADER_SIZE;
+    switch (hdr.type) {
+    case EMESH_PACKET_TYPE_BEACON:
+        handleBeacon(hdr, payload, rssi, snr);
+        break;
+    case EMESH_PACKET_TYPE_REG_RESPONSE:
+        handleRegResponse(hdr, payload);
+        break;
+    case EMESH_PACKET_TYPE_DATA:
+        if (node_app_on_data(&app, &hdr, payload, millis())) {
+            hapticPulse();
+            if (view == View::CHAT) drawChat();
+            else unread++;              // do not steal the screen
+            drawHeader();
+        }
+        break;
+    case EMESH_PACKET_TYPE_ACK:
+        node_app_on_ack(&app, &hdr, payload);
+        break;
+    default:
+        break;
+    }
+}
+
+// ── Touch actions ─────────────────────────────────────────────────────────
+static void handleTap(const TouchPoint &tp) {
+    if (view == View::REPLY) {
+        for (int i = 0; i < 6; i++) {
+            if (!insideRect(tp.x, tp.y, replyRect(i))) continue;
+            const node_app_msg_t *m = node_app_message(&app, 0);
+            uint32_t dest = m != nullptr ? m->from : EMESH_DEST_BROADCAST;
+            if (!node_app_send_text(&app, dest, REPLIES[i], millis())) {
+                Serial.println("[CHAT] cannot send (not joined, no key or busy)");
+            }
+            hapticPulse();
+            showView(View::CHAT);
+            return;
+        }
+        if (insideRect(tp.x, tp.y, BACK_BTN)) showView(View::CHAT);
         return;
     }
 
-    BeaconInfo b = {};
-    b.src_id   = u32le(buf + 3);
-    b.rssi     = rssi;
-    b.snr      = snr;
-    b.utc_ms   = u64le(p + 2);
-    b.stratum  = p[14];
-    b.reg_open = (p[15] & 0x01u) != 0u;
-    rxSeq      = (uint16_t)buf[11] | ((uint16_t)buf[12]<<8);
-
-    if (len >= EMESH_HEADER_SIZE + BEACON_PAYLOAD_FULL) {
-        b.has_telem  = true;
-        b.tx_power   = (int8_t)p[17];
-        b.node_count = p[19];
-        b.uptime_s   = u32le(p + 20);
+    if (insideRect(tp.x, tp.y, STATUS_AREA)) {
+        showView(view == View::STATUS ? View::CHAT : View::STATUS);
+    } else if (view == View::CHAT) {
+        if (insideRect(tp.x, tp.y, BACK_BTN)) {
+            showView(View::STATUS);
+        } else if (app.have_key && insideRect(tp.x, tp.y, REPLY_BTN)) {
+            showView(View::REPLY);
+        }
+    } else if (reg.state == NODE_REG_IDLE &&
+               insideRect(tp.x, tp.y, SUBSCRIBE_BTN)) {
+        node_reg_join(&reg, millis());
+        Serial.printf("[REG] JOIN tapped @ (%u,%u): waiting for a beacon.\n",
+                      tp.x, tp.y);
+        hapticPulse();
+        drawTxBar();
     }
-
-    last         = b;
-    lastBeaconMs = millis();
-    beaconSeen   = true;
-    if (b.utc_ms > 0) {
-        utcBaseMs = b.utc_ms;
-        milliBase = lastBeaconMs;
-    }
-
-    Serial.printf("[BEACON] src=0x%08X  rssi=%.1fdBm  snr=%.1fdB"
-                  "  stratum=%u  reg=%s\n",
-                  (unsigned)b.src_id, rssi, snr, b.stratum,
-                  b.reg_open ? "open" : "closed");
-    if (b.has_telem)
-        Serial.printf("         txPwr=%ddBm  nodes=%u  uptime=%us\n",
-                      (int)b.tx_power, b.node_count, b.uptime_s);
-
-    drawHeader();
-    drawStatus();
-    drawTxBar();
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -632,6 +955,23 @@ void setup() {
         uint64_t mac = ESP.getEfuseMac();
         NODE_ID = (uint32_t)(mac ^ (mac >> 32));
     }
+
+    node_reg_init(&reg, NODE_ID);
+    if (!prefs.begin("emesh", false)) {
+        Serial.println("[NVS] unavailable: chat cannot send");
+    }
+    node_app_init(&app, NODE_ID, &APP_OPS, nullptr);
+    {
+        uint8_t key[32];
+        if (prefs.getBytesLength("key") == sizeof(key) &&
+            prefs.getBytes("key", key, sizeof(key)) == sizeof(key)) {
+            node_app_set_key(&app, key);
+        }
+        memset(key, 0, sizeof(key));
+    }
+    emesh_bucket_init(&airtime, millis());
+    // Random start, so a reboot does not repeat remembered sequence numbers.
+    txSeq = (uint16_t)esp_random();
 
     // Backlight
     pinMode(TFT_BL, OUTPUT);
@@ -722,8 +1062,8 @@ void setup() {
     Serial.printf("[Node] ID=0x%08X\n", (unsigned)NODE_ID);
     Serial.printf("[Radio] %.3f MHz  SF%d  BW%.0f kHz  CR4/%d  SW=0x%02X\n",
                   FREQ_MHZ, SF, BW_KHZ, CR, SYNC_WORD);
-    Serial.printf("[TX] Will send DATA every %u s\n", TX_INTERVAL_S);
-    Serial.println("[TX] Subscription disabled on boot. Tap JOIN on touchscreen.");
+    Serial.printf("[TX] Telemetry every %u s once registered\n", (unsigned)TX_INTERVAL_S);
+    Serial.println("[TX] Locked on boot. Tap JOIN on touchscreen.");
 
     radio.invertIQ(false);  // non-inverted — matches gateway
     startReceiveSafe();
@@ -743,18 +1083,26 @@ static uint32_t lastAgeMs = 0;
 void loop() {
     uint32_t now = millis();
 
-    // ── Touchscreen JOIN button ─────────────────────────────────────────
-    if (!subscribed && touchOk && (now - lastTouchMs) > 60u) {
-        lastTouchMs = now;
+    // ── Touchscreen: act on the press edge, 250 ms debounce ─────────────
+    static uint32_t lastPollMs = 0;
+    if (touchOk && (now - lastPollMs) > 30u) {
+        lastPollMs = now;
         TouchPoint tp = readTouchPoint();
-        if (tp.pressed && insideRect(tp.x, tp.y, SUBSCRIBE_BTN)) {
-            subscribed = true;
-            lastTxMs = now;  // start interval countdown from subscription time
-            Serial.printf("[TX] Subscribed via touch @ (%u,%u): periodic TX enabled.\n",
-                          tp.x, tp.y);
-            hapticPulse();
-            drawTxBar();
+        bool edge = tp.pressed && !touchWasDown;
+        touchWasDown = tp.pressed;
+        if (edge && (now - lastTouchMs) >= 250u) {
+            lastTouchMs = now;
+            handleTap(tp);
         }
+    }
+
+    pollSerial();
+
+    // ── BUZZ command: 5 pulses, 300 ms apart ────────────────────────────
+    if (buzzLeft > 0 && (int32_t)(now - buzzNextMs) >= 0) {
+        hapticPulse();
+        buzzLeft--;
+        buzzNextMs = now + 300u;
     }
 
     // ── PMU header refresh every 5 s ─────────────────────────────────────
@@ -785,7 +1133,7 @@ void loop() {
     // ── Age fields refresh every 1 s ─────────────────────────────────────
     if (now - lastAgeMs > 1000u) {
         lastAgeMs = now;
-        if (beaconSeen) {
+        if (beaconSeen && view == View::STATUS) {
             // Redraw just the age line in the status area
             tft.fillRect(0, 190, 240, 18, CLR_BG);
             tft.setTextSize(1); tft.setTextColor(CLR_DIM, CLR_BG);
@@ -795,21 +1143,51 @@ void loop() {
             snprintf(buf, sizeof(buf), "RX seq#%u  %us ago", seq, age);
             tft.setCursor(4, 190); tft.print(buf);
         }
-        drawTxBar();
-    }
-
-    // ── Periodic TX ──────────────────────────────────────────────────────
-    if (subscribed && radioMode != RadioMode::SLEEP &&
-        (now - lastTxMs) >= TX_INTERVAL_S * 1000u) {
-        sendTelemetryPacket();
+        if (view == View::STATUS) drawTxBar();
     }
 
     // ── RX poll (no interrupt handler; poll DIO1 packet-ready line) ───────
+    // Before any TX, so a waiting packet is not lost.
     if (radioMode == RadioMode::RX && rxPacketPending()) {
         handlePacket();
         // Always restart receive after reading (in case it didn't auto-restart)
         if (!startReceiveSafe()) {
             (void)recoverRadio("startReceive after RX");
         }
+    }
+
+    // ── Registration timers ───────────────────────────────────────────────
+    {
+        uint8_t frame[NODE_REG_FRAME_SIZE];
+        bool wasJoined = node_reg_is_registered(&reg);
+        uint8_t n = node_reg_poll(&reg, millis(), esp_random(), &txSeq, frame);
+        if (n > 0 && sendFrame(frame, n)) {
+            Serial.printf("[REG] SUBSCRIPTION to 0x%08X  try %u\n",
+                          (unsigned)reg.target_id, reg.tries);
+        }
+        if (wasJoined && !node_reg_is_registered(&reg)) {
+            Serial.println("[REG] Gateway lost — joining again");
+            drawTxBar();
+        }
+    }
+
+    // ── Outgoing chat ────────────────────────────────────────────────────
+    {
+        node_app_out_t was = app.out;
+        node_app_tick(&app, millis());
+        static node_app_out_t shown = NODE_APP_OUT_NONE;
+        if (view == View::CHAT && (app.out != was || app.out != shown)) {
+            shown = app.out;
+            drawChat();
+        }
+    }
+
+    // ── Periodic telemetry, only while registered ─────────────────────────
+    // Held back while a registration answer is pending.
+    if (node_reg_is_registered(&reg) && !node_reg_busy(&reg) &&
+        radioMode != RadioMode::SLEEP &&
+        (millis() - lastTxMs) >= txIntervalS * 1000u &&
+        clearOfBeacons(EMESH_FRAME_HEADER_SIZE + EMESH_TELEM_PAYLOAD_SIZE)) {
+        sendTelemetryPacket();
     }
 }

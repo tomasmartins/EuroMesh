@@ -170,7 +170,7 @@ HAL_StatusTypeDef sx1276_send_bytes(sx1276_t *radio, const uint8_t *data,
 }
 
 HAL_StatusTypeDef sx1276_receive_bytes(sx1276_t *radio, uint8_t *buffer,
-                                       uint8_t buffer_capacity,
+                                       uint16_t buffer_capacity,
                                        uint8_t *received_length,
                                        sx1276_rx_metadata_t *metadata)
 {

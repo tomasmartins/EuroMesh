@@ -3,9 +3,7 @@
  *                     Linux / Raspberry Pi version (no STM32 HAL).
  *
  * Protocol constants are identical to the relay version.
- * emesh_get_node_id() reads the RPi CPU serial from /proc/cpuinfo and folds
- * it to 32 bits.  Falls back to the process PID for development environments
- * that do not expose a CPU serial (e.g., x86 build machines).
+ * emesh_get_node_id() is implemented in node_id.c.
  */
 
 #ifndef EMESH_NODE_CAPS_H
@@ -13,10 +11,6 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,39 +39,12 @@ extern "C" {
 /* ── Broadcast destination ───────────────────────────────────────────────── */
 #define EMESH_DEST_BROADCAST  0xFFFFFFFFU
 
-/* ── Node ID (Raspberry Pi CPU serial, folded to 32 bits) ────────────────── */
-/*
- * Reads "Serial : <hex>" from /proc/cpuinfo.
- * Folds the 64-bit serial to 32 bits via XOR.
- * Returns (uint32_t)getpid() as a fallback on non-RPi hosts.
- */
-static inline uint32_t emesh_get_node_id(void)
-{
-    FILE    *f;
-    char     line[256];
-    uint64_t serial = 0U;
+/* ── Node ID (node_id.c) ─────────────────────────────────────────────────── */
+/* Stable 32-bit ID of this machine; never 0 or EMESH_DEST_BROADCAST. */
+uint32_t emesh_get_node_id(void);
 
-    f = fopen("/proc/cpuinfo", "r");
-    if (f != NULL) {
-        while (fgets(line, (int)sizeof(line), f) != NULL) {
-            if (strncmp(line, "Serial", 6) == 0) {
-                const char *colon = strchr(line, ':');
-                if (colon != NULL) {
-                    serial = (uint64_t)strtoull(colon + 2, NULL, 16);
-                }
-                break;
-            }
-        }
-        fclose(f);
-    }
-
-    if (serial == 0U) {
-        /* Fallback for non-RPi hosts (development / CI). */
-        serial = (uint64_t)(unsigned)getpid();
-    }
-
-    return (uint32_t)(serial ^ (serial >> 32));
-}
+/* As above, reading /proc and /sys below the directory root ("" = real). */
+uint32_t emesh_node_id_from(const char *root);
 
 #ifdef __cplusplus
 }

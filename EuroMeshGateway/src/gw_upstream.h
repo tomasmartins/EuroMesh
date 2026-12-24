@@ -33,8 +33,20 @@ extern "C" {
 
 /* ── Tuning constants ────────────────────────────────────────────────────── */
 
-/* Scan for an upstream gateway for this long before going standalone. */
-#define GW_UPSTREAM_SCAN_TIMEOUT_MS     90000U  /* 90 s (1.5 × 60 s beacon) */
+/*
+ * Listen for this long, without transmitting, before taking a beacon slot
+ * (by registering upstream or by going standalone).
+ */
+#define GW_UPSTREAM_SCAN_TIMEOUT_MS    300000U  /* 5 minutes */
+
+/*
+ * Random extra listening time, so that gateways powered up together do not
+ * take their slots at the same moment.
+ */
+#define GW_UPSTREAM_SCAN_JITTER_MS     120000U
+
+/* Give up on a candidate that has been silent for this long while scanning. */
+#define GW_UPSTREAM_CANDIDATE_MS        90000U
 
 /* Timeout waiting for REG_RESPONSE after sending SUBSCRIPTION. */
 #define GW_UPSTREAM_REG_TIMEOUT_MS       5000U  /* 5 s per retry            */
