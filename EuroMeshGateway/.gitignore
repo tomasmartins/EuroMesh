@@ -3,3 +3,7 @@ src/*.o
 libloragw/obj/
 libloragw/libloragw.a
 libloragw/inc/config.h
+*.d
+tools/*.o
+tools/emesh-msg
+tools/test_sx1301

@@ -52,7 +52,7 @@ int main(int argc, char *argv[])
 
         while (time(NULL) < deadline) {
             len = 0;
-            if (lgw_hal_receive(buf, (uint8_t)sizeof(buf), &len, &meta)) {
+            if (lgw_hal_receive(buf, (uint16_t)sizeof(buf), &len, &meta)) {
                 printf("[test_sx1301] RX  len=%-3u  rssi=%.0f dBm  snr=%.1f dB  "
                        "ts=%u us\n",
                        len, meta.rssi_dbm, meta.snr_db, meta.timestamp_us);

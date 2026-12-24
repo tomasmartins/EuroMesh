@@ -1,3 +1,5 @@
+#include <stddef.h>
+
 #include "neighbour_adv.h"
 #include "emesh_packet_types.h"
 

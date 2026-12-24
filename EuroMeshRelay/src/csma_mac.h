@@ -15,6 +15,7 @@
 
 #include <stdbool.h>
 
+#include "emesh_airtime.h"
 #include "emesh_frame.h"
 #include "sx1276.h"
 
@@ -28,6 +29,7 @@ typedef struct {
     uint32_t  backoff_max_ms;
     uint8_t   max_attempts;
     uint32_t  prng_state;   /* LCG state for collision-avoidance jitter */
+    emesh_bucket_t bucket;  /* duty-cycle budget, all TX counted    */
 } csma_mac_t;
 
 /*
@@ -47,7 +49,9 @@ bool csma_mac_cad_clear(csma_mac_t *mac);
 /*
  * Build a complete wire frame (header + payload) and transmit it using
  * CAD-based LBT.  payload[0] must be the EMESH packet type byte.
- * Returns HAL_TIMEOUT if max_attempts are exhausted without a clear channel.
+ * Returns HAL_TIMEOUT if max_attempts are exhausted without a clear channel,
+ * HAL_BUSY if the airtime budget is spent.  BEACON, SUBSCRIPTION and
+ * REG_RESPONSE always go out but are charged.
  */
 HAL_StatusTypeDef csma_mac_send(csma_mac_t *mac,
                                 const emesh_frame_header_t *header,

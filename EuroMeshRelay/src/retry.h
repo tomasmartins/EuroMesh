@@ -22,6 +22,7 @@
 
 #include "emesh_frame.h"
 #include "csma_mac.h"
+#include "frame_queue.h"
 
 #ifdef __cplusplus
 extern "C" {

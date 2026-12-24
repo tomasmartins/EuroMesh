@@ -1,3 +1,5 @@
+#include <stddef.h>
+
 #include "emesh_frame.h"
 
 void emesh_frame_encode_header(const emesh_frame_header_t *header, uint8_t *buffer)

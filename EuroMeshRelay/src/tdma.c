@@ -33,3 +33,22 @@ bool tdma_is_in_reg_window(uint32_t frame_start_ms, uint32_t now_ms)
     /* Unsigned subtraction correctly handles HAL_GetTick() wrap-around. */
     return (now_ms - start) < TDMA_REG_SLOT_MS;
 }
+
+uint32_t tdma_next_beacon_utc_ms(uint32_t now_ms, uint64_t utc_ms,
+                                 uint8_t slot_index, uint32_t last_beacon_ms)
+{
+    uint32_t phase = (uint32_t)(utc_ms % TDMA_SUPERFRAME_PERIOD_MS);
+    uint32_t wait  = ((uint32_t)slot_index * TDMA_SLOT_MS
+                      + TDMA_SUPERFRAME_PERIOD_MS - phase)
+                     % TDMA_SUPERFRAME_PERIOD_MS;
+    uint32_t target = now_ms + wait;
+
+    if (wait > TDMA_SUPERFRAME_PERIOD_MS - 500U) {
+        target -= TDMA_SUPERFRAME_PERIOD_MS;
+    }
+    if ((int32_t)(target - last_beacon_ms)
+            < (int32_t)(TDMA_SUPERFRAME_PERIOD_MS / 2U)) {
+        target += TDMA_SUPERFRAME_PERIOD_MS;
+    }
+    return target;
+}

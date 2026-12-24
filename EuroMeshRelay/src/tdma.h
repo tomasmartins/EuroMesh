@@ -115,6 +115,15 @@ uint32_t tdma_reg_window_end_ms(uint32_t frame_start_ms);
  */
 bool tdma_is_in_reg_window(uint32_t frame_start_ms, uint32_t now_ms);
 
+/*
+ * Tick at which the next beacon on slot_index is due, with super-frames
+ * aligned to the UTC minute.  A slot missed by less than 500 ms is still due
+ * (the result is then in the past).  Never closer than half a super-frame to
+ * last_beacon_ms, so a clock step cannot make a node beacon twice.
+ */
+uint32_t tdma_next_beacon_utc_ms(uint32_t now_ms, uint64_t utc_ms,
+                                 uint8_t slot_index, uint32_t last_beacon_ms);
+
 /* ── Legacy shim ─────────────────────────────────────────────────────────── */
 /*
  * Equivalent to tdma_next_slot_ms(now_ms, TDMA_GATEWAY_SLOT_INDEX).

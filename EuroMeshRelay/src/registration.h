@@ -5,9 +5,8 @@
  *   reg_ctx_t tracks the per-node state machine:
  *     UNREGISTERED → PENDING → REGISTERED → REREGISTERING (mobile)
  *
- *   Call reg_ctx_tick() every super-frame beacon window.  When the node
- *   hears a beacon with net_flags BEACON_NET_FLAG_REG_OPEN, reg_ctx_tick()
- *   transmits a SUBSCRIPTION request in the registration slot and waits for
+ *   reg_ctx_tick() arms a SUBSCRIPTION when a beacon with
+ *   BEACON_NET_FLAG_REG_OPEN is heard; reg_ctx_poll() sends it and waits for
  *   a REG_RESPONSE.
  *
  * Relay / Gateway side:
@@ -19,7 +18,8 @@
  *   [type:1][capability:1][req_slots:1][heard_rssi:1][seq:2LE]
  *
  * ── REG_RESPONSE payload (8 bytes) ──────────────────────────────────────
- *   [type:1][status:1][pan_id:2LE][stratum:1][nb_adv_interval_s:1][_:2]
+ *   [type:1][status:1][pan_id:2LE][stratum:1][nb_adv_interval_s:1]
+ *   [beacon_slot:1][_:1]   (beacon_slot 0xFF = no TDMA slot assigned)
  */
 
 #ifndef REGISTRATION_H
@@ -48,7 +48,7 @@ extern "C" {
 
 /* ── Retry config ────────────────────────────────────────────────────────── */
 #define REG_MAX_ATTEMPTS      5U     /* before giving up on current relay   */
-#define REG_RESPONSE_WAIT_MS  400U   /* time to listen for REG_RESPONSE     */
+#define REG_RESPONSE_WAIT_MS  1500U  /* time to listen for REG_RESPONSE     */
 
 /* ── Sub-request codec structs ───────────────────────────────────────────── */
 typedef struct {
@@ -82,6 +82,7 @@ typedef enum {
     REG_STATE_PENDING,        /* request sent, awaiting REG_RESPONSE      */
     REG_STATE_REGISTERED,
     REG_STATE_REREGISTERING,  /* mobile node triggered re-registration    */
+    REG_STATE_ARMED,          /* parent chosen, request due at tx_at_ms   */
 } reg_state_t;
 
 typedef struct {
@@ -97,28 +98,33 @@ typedef struct {
     uint32_t    pending_deadline_ms;/* tick after which PENDING → retry    */
     uint16_t    req_seq;            /* incremented on each request         */
     int8_t      best_rssi_dbm;      /* RSSI of best beacon heard           */
+    uint8_t     beacon_slot;        /* assigned slot, 0xFF = none          */
+    bool        reregister;         /* set the REREGISTER flag             */
+    uint32_t    tx_at_ms;           /* when ARMED: tick to transmit        */
 } reg_ctx_t;
 
 void reg_ctx_init(reg_ctx_t *ctx, uint8_t capability);
 
 /*
- * Drive the node-side registration state machine.
- * Call once per super-frame, after receiving (or missing) the beacon.
- *
- * reg_window_open: true if the beacon's net_flags had BEACON_NET_FLAG_REG_OPEN.
- * reg_slot_start_ms: absolute tick at which the registration slot begins.
- * best_beacon_rssi: RSSI of the beacon just received (or INT8_MIN if missed).
- * parent_id: src_id of the beacon sender.
- * parent_stratum: stratum field from the beacon.
+ * Call for each beacon from an eligible parent.  If the window is open and we
+ * are not registered, arms a SUBSCRIPTION for tick tx_at_ms.  While armed, a
+ * stronger parent replaces the chosen one.  Never transmits.
  */
 void reg_ctx_tick(reg_ctx_t *ctx,
+                  bool        reg_window_open,
+                  uint32_t    tx_at_ms,
+                  int8_t      beacon_rssi,
+                  uint32_t    parent_id,
+                  uint8_t     parent_stratum);
+
+/*
+ * Call from the receive loop.  Sends an armed SUBSCRIPTION when it is due and
+ * times out an unanswered one.  seq is the sender's frame counter.
+ */
+void reg_ctx_poll(reg_ctx_t *ctx,
                   csma_mac_t *mac,
                   uint32_t    my_id,
-                  bool        reg_window_open,
-                  uint32_t    reg_slot_start_ms,
-                  int8_t      best_beacon_rssi,
-                  uint32_t    parent_id,
-                  uint8_t     parent_stratum,
+                  uint16_t   *seq,
                   uint32_t    now_ms);
 
 /*
@@ -164,14 +170,16 @@ typedef struct {
     uint16_t         pan_id;
     uint8_t          local_stratum;
     uint8_t          _pad;
+    uint16_t        *tx_seq;             /* sender's shared frame counter    */
 } reg_relay_t;
 
 void reg_relay_init(reg_relay_t *relay, uint16_t pan_id,
                     uint8_t local_stratum, uint8_t nb_adv_interval_s,
-                    uint8_t my_beacon_slot);
+                    uint8_t my_beacon_slot, uint16_t *tx_seq);
 
 /*
- * Process an incoming SUBSCRIPTION request.
+ * Process an incoming SUBSCRIPTION request.  Ignored unless addressed to
+ * my_id.
  * If valid, inserts/updates the node registry, builds a REG_RESPONSE,
  * and unicasts it back via mac.
  * my_id is the relay's own src_id (used as frame header src).
@@ -184,6 +192,9 @@ void reg_relay_handle_request(reg_relay_t *relay,
                               uint8_t        req_payload_len,
                               int16_t        req_rssi_dbm,
                               uint32_t       now_ms);
+
+/* A frame of any kind from a registered node shows it is still there. */
+void reg_relay_touch(reg_relay_t *relay, uint32_t node_id, uint32_t now_ms);
 
 /*
  * Evict nodes that have not been seen for max_age_ms.

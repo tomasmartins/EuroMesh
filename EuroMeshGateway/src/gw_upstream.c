@@ -3,6 +3,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "gw_upstream.h"
@@ -22,6 +23,7 @@ static uint8_t             g_capability   = 0U;
 
 /* Scan / retry timing (monotonic ms). */
 static uint64_t g_scan_start_ms  = 0U;
+static uint32_t g_listen_ms      = GW_UPSTREAM_SCAN_TIMEOUT_MS;
 static uint64_t g_reg_sent_ms    = 0U;
 static uint8_t  g_retry_count    = 0U;
 
@@ -44,6 +46,8 @@ static void enter_scanning(uint64_t now_ms)
 {
     g_state         = GW_UP_SCANNING;
     g_scan_start_ms = now_ms;
+    g_listen_ms     = GW_UPSTREAM_SCAN_TIMEOUT_MS
+                    + (uint32_t)(rand() % (int)GW_UPSTREAM_SCAN_JITTER_MS);
     g_upstream_id   = 0U;
     g_retry_count   = 0U;
     g_needs_tx      = false;
@@ -58,7 +62,7 @@ void gw_upstream_init(uint32_t my_id, uint8_t capability, uint64_t now_ms)
     g_capability = capability;
     enter_scanning(now_ms);
     printf("[UP] Scanning for upstream gateway (timeout %u s)...\n",
-           GW_UPSTREAM_SCAN_TIMEOUT_MS / 1000U);
+           g_listen_ms / 1000U);
 }
 
 /* ── Event inputs ────────────────────────────────────────────────────────── */
@@ -93,7 +97,8 @@ void gw_upstream_on_beacon(uint32_t src_id,
         }
         g_upstream_last_ms = now_ms;
 
-        if (reg_open && g_upstream_id == src_id) {
+        if (reg_open && g_upstream_id == src_id
+            && (now_ms - g_scan_start_ms) >= g_listen_ms) {
             printf("[UP] Upstream GW 0x%08X has reg window open — arming SUBSCRIPTION\n",
                    src_id);
             g_needs_tx = true;
@@ -172,7 +177,9 @@ bool gw_upstream_tick(uint64_t now_ms)
         if (g_needs_tx) {
             return true;
         }
-        if ((now_ms - g_scan_start_ms) >= GW_UPSTREAM_SCAN_TIMEOUT_MS) {
+        if ((now_ms - g_scan_start_ms) >= g_listen_ms
+            && (g_upstream_id == 0U
+                || (now_ms - g_upstream_last_ms) >= GW_UPSTREAM_CANDIDATE_MS)) {
             printf("[UP] Scan timeout — no upstream gateway found, "
                    "operating standalone (stratum 0)\n");
             g_state      = GW_UP_STANDALONE;

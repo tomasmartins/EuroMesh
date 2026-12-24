@@ -39,8 +39,9 @@
  *
  * Current implementation:
  *   - Each gateway records RSSI per node locally in gw_node_entry_t.
- *   - Inter-gateway RSSI sharing (needed for trilateration) is a future
- *     feature; it will use either IP backhaul or a new RSSI_REPORT LoRa frame.
+ *   - Gateways advertise their own position and their observations in
+ *     NEIGHBOUR_ADV frames over LoRa, so a receiving gateway can combine
+ *     the reports of its peers for trilateration.
  */
 
 #ifndef LOCATION_ADV_H

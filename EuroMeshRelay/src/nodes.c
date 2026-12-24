@@ -10,7 +10,8 @@ void nodes_relay_open_reg_window(reg_relay_t *relay,
                                  csma_mac_t  *mac,
                                  sx1276_t    *radio,
                                  uint32_t     my_id,
-                                 uint32_t     window_ms)
+                                 uint32_t     window_ms,
+                                 nodes_frame_cb_t other)
 {
     uint32_t             start_ms;
     uint8_t              rx_frame[EMESH_FRAME_FIFO_SIZE];
@@ -41,12 +42,18 @@ void nodes_relay_open_reg_window(reg_relay_t *relay,
 
         emesh_frame_decode_header(rx_frame, &hdr);
 
-        /* Only process SUBSCRIPTION requests during this window. */
+        if (hdr.length > rx_len - EMESH_FRAME_HEADER_SIZE) {
+            continue;   /* truncated */
+        }
+        payload_len = hdr.length;
+
         if (hdr.type != EMESH_PACKET_TYPE_SUBSCRIPTION) {
+            if (other != NULL) {
+                other(my_id, &hdr, &rx_frame[EMESH_FRAME_HEADER_SIZE],
+                      payload_len, &meta, HAL_GetTick());
+            }
             continue;
         }
-
-        payload_len = (uint8_t)(rx_len - EMESH_FRAME_HEADER_SIZE);
 
         reg_relay_handle_request(relay, mac, my_id,
                                  &hdr,

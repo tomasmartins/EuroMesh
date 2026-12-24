@@ -1,4 +1,5 @@
 #include "csma_mac.h"
+#include "emesh_packet_types.h"
 
 /* ── PRNG (Numerical Recipes LCG) ────────────────────────────────────────── */
 
@@ -34,6 +35,7 @@ void csma_mac_init(csma_mac_t *mac, sx1276_t *radio,
     mac->backoff_min_ms = backoff_min_ms;
     mac->backoff_max_ms = backoff_max_ms;
     mac->max_attempts   = max_attempts;
+    emesh_bucket_init(&mac->bucket, HAL_GetTick());
     /* Seed PRNG from current tick XOR stack address for per-boot variation. */
     mac->prng_state     = HAL_GetTick() ^ (uint32_t)(uintptr_t)mac;
 }
@@ -65,7 +67,7 @@ HAL_StatusTypeDef csma_mac_send(csma_mac_t *mac,
             || payload == NULL || payload_length == 0U) {
         return HAL_ERROR;
     }
-    if ((uint16_t)payload_length + EMESH_FRAME_HEADER_SIZE > EMESH_FRAME_FIFO_SIZE) {
+    if ((uint16_t)payload_length + EMESH_FRAME_HEADER_SIZE > 255U) {
         return HAL_ERROR;
     }
 
@@ -77,6 +79,15 @@ HAL_StatusTypeDef csma_mac_send(csma_mac_t *mac,
 
     while (attempt < mac->max_attempts) {
         if (csma_mac_cad_clear(mac)) {
+            uint32_t us = emesh_airtime_us(frame_length);
+
+            if (header->type == EMESH_PACKET_TYPE_BEACON
+                    || header->type == EMESH_PACKET_TYPE_SUBSCRIPTION
+                    || header->type == EMESH_PACKET_TYPE_REG_RESPONSE) {
+                emesh_bucket_charge(&mac->bucket, us, HAL_GetTick());
+            } else if (!emesh_bucket_try(&mac->bucket, us, HAL_GetTick())) {
+                return HAL_BUSY;
+            }
             return sx1276_send_bytes(mac->radio, frame, frame_length, 2000U);
         }
         HAL_Delay(csma_next_backoff_ms(mac));
