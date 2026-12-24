@@ -16,4 +16,7 @@
 #define LV_FONT_MONTSERRAT_36 1
 #define LV_FONT_MONTSERRAT_48 1
 
+/* Eight screens plus the gateway list: more than the 48 KB default. */
+#define LV_MEM_SIZE (64U * 1024U)
+
 #endif /* LV_CONF_H */

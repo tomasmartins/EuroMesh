@@ -1,3 +1,5 @@
+#include <stddef.h>
+
 #include "neighbour_table.h"
 #include "emesh_node_caps.h"
 
@@ -35,8 +37,13 @@ void nb_table_update(nb_table_t *tbl,
         if (tbl->entries[i].node_id == node_id) {
             tbl->entries[i].rssi_dbm      = rssi_dbm;
             tbl->entries[i].snr_db        = snr_db;
-            tbl->entries[i].tier          = tier;
-            tbl->entries[i].stratum       = stratum;
+            /* A frame that says nothing about these keeps what we know. */
+            if (tier != 0U) {
+                tbl->entries[i].tier      = tier;
+            }
+            if (stratum != EMESH_STRATUM_UNKNOWN) {
+                tbl->entries[i].stratum   = stratum;
+            }
             tbl->entries[i].last_heard_ms = now_ms;
             return;
         }

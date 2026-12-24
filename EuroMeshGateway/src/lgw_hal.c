@@ -37,6 +37,12 @@
 
 static bool g_started = false;
 
+/* Packets fetched from the concentrator but not yet handed to the caller. */
+#define LGW_RX_BATCH 4
+static struct lgw_pkt_rx_s g_rxpkt[LGW_RX_BATCH];
+static int g_rx_count = 0;
+static int g_rx_next  = 0;
+
 /* ── SX1301 GPIO reset ───────────────────────────────────────────────────── */
 
 /*
@@ -162,6 +168,8 @@ void lgw_hal_stop(void)
         (void)lgw_stop();
         g_started = false;
     }
+    g_rx_count = 0;
+    g_rx_next  = 0;
 }
 
 /* ── Frame I/O ───────────────────────────────────────────────────────────── */
@@ -169,49 +177,54 @@ void lgw_hal_stop(void)
 bool lgw_hal_receive(uint8_t *buf, uint16_t buf_capacity,
                      uint8_t *len_out, lgw_rx_meta_t *meta)
 {
-    struct lgw_pkt_rx_s rxpkt[4]; /* fetch up to 4 queued packets per call  */
-    int nb_pkt;
-    int i;
+    bool fetched = false;
 
     if (!g_started || buf == NULL || len_out == NULL || meta == NULL) {
         return false;
     }
 
-    nb_pkt = lgw_receive((int)(sizeof(rxpkt) / sizeof(rxpkt[0])), rxpkt);
-    if (nb_pkt == LGW_HAL_ERROR) {
-        fprintf(stderr, "[lgw_hal] lgw_receive() error\n");
-        return false;
+    for (;;) {
+        /* Serve what is left of the last batch before asking for more. */
+        while (g_rx_next < g_rx_count) {
+            const struct lgw_pkt_rx_s *p = &g_rxpkt[g_rx_next++];
+
+            /* Accept only LoRa packets with a good CRC. */
+            if (p->modulation != MOD_LORA) {
+                continue;
+            }
+            if (p->status != STAT_CRC_OK) {
+                continue;
+            }
+            /* Accept only SF7 (the relay's SF). */
+            if (p->datarate != DR_LORA_SF7) {
+                continue;
+            }
+            if ((uint16_t)p->size > buf_capacity || p->size > 255U) {
+                fprintf(stderr, "[lgw_hal] frame too large (%u > %u)\n",
+                        (unsigned)p->size, (unsigned)buf_capacity);
+                continue;
+            }
+
+            memcpy(buf, p->payload, p->size);
+            *len_out           = (uint8_t)p->size;
+            meta->rssi_dbm     = p->rssi;
+            meta->snr_db       = p->snr;
+            meta->timestamp_us = p->count_us;
+            return true;
+        }
+
+        if (fetched) {
+            return false; /* nothing received */
+        }
+        fetched    = true;
+        g_rx_next  = 0;
+        g_rx_count = lgw_receive(LGW_RX_BATCH, g_rxpkt);
+        if (g_rx_count == LGW_HAL_ERROR) {
+            fprintf(stderr, "[lgw_hal] lgw_receive() error\n");
+            g_rx_count = 0;
+            return false;
+        }
     }
-
-    for (i = 0; i < nb_pkt; i++) {
-        const struct lgw_pkt_rx_s *p = &rxpkt[i];
-
-        /* Accept only LoRa packets with a good CRC. */
-        if (p->modulation != MOD_LORA) {
-            continue;
-        }
-        if (p->status != STAT_CRC_OK) {
-            continue;
-        }
-        /* Accept only SF7 (the relay's SF). */
-        if (p->datarate != DR_LORA_SF7) {
-            continue;
-        }
-        if ((uint16_t)p->size > (uint16_t)buf_capacity) {
-            fprintf(stderr, "[lgw_hal] frame too large (%u > %u)\n",
-                    (unsigned)p->size, (unsigned)buf_capacity);
-            continue;
-        }
-
-        memcpy(buf, p->payload, p->size);
-        *len_out          = (uint8_t)p->size;
-        meta->rssi_dbm    = p->rssi;
-        meta->snr_db      = p->snr;
-        meta->timestamp_us = p->count_us;
-        return true; /* return the first valid frame; caller loops for more */
-    }
-
-    return false; /* nothing received */
 }
 
 bool lgw_hal_transmit(const uint8_t *buf, uint8_t len)

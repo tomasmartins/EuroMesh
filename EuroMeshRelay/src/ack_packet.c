@@ -47,6 +47,10 @@ size_t emesh_ack_payload_size(const emesh_ack_packet_t *ack)
         size += sizeof(uint32_t);
     }
 
+    if ((ack->flags & EMESH_ACK_FLAG_NAK) != 0u) {
+        size += sizeof(uint8_t);
+    }
+
     return size;
 }
 
@@ -84,6 +88,10 @@ bool emesh_ack_encode(const emesh_ack_packet_t *ack, uint8_t *buffer, size_t buf
     if ((ack->flags & EMESH_ACK_FLAG_PPS_TICK_PRESENT) != 0u) {
         write_u32_le(&buffer[offset], ack->pps_tick_ms);
         offset += sizeof(uint32_t);
+    }
+
+    if ((ack->flags & EMESH_ACK_FLAG_NAK) != 0u) {
+        buffer[offset++] = ack->nak_reason;
     }
 
     if (encoded_size != NULL) {
@@ -140,6 +148,12 @@ bool emesh_ack_decode(emesh_ack_packet_t *ack, const uint8_t *buffer, size_t buf
         offset += sizeof(uint32_t);
     } else {
         ack->pps_tick_ms = 0u;
+    }
+
+    /* A NAK without the reason byte is still a NAK (reason 0). */
+    ack->nak_reason = EMESH_NAK_UNSPECIFIED;
+    if ((ack->flags & EMESH_ACK_FLAG_NAK) != 0u && buffer_size > offset) {
+        ack->nak_reason = buffer[offset++];
     }
 
     if (decoded_size != NULL) {

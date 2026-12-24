@@ -27,7 +27,7 @@ bool swallow   = false;   // ignore the touch that woke the screen
 bool failed    = false;   // radio error screen stays up
 
 // Home is the watch face, or the searching screen until a beacon is heard.
-lv_obj_t *scrSearch, *scrFace, *scrSignal, *scrJoin, *scrNode, *scrSettings, *scrList;
+lv_obj_t *scrSearch, *scrFace, *scrSignal, *scrJoin, *scrNode, *scrSettings, *scrList, *scrChat, *scrReply;
 
 lv_obj_t *faceLink, *faceBatt, *faceTime, *faceDate, *faceGw, *faceRssi;
 lv_obj_t *searchBatt, *searchHint;
@@ -39,6 +39,11 @@ lv_obj_t *rowBtn[UI_MAX_GATEWAYS], *rowId[UI_MAX_GATEWAYS],
          *rowVia[UI_MAX_GATEWAYS], *rowRssi[UI_MAX_GATEWAYS];
 uint32_t  rowGateway[UI_MAX_GATEWAYS];
 uint32_t  selected = 0;          // gateway shown on the Signal screen
+lv_obj_t *faceMsg, *chatText, *chatStatus, *chatReply, *nodeGateway;
+uint32_t  seen = 0;              // messages already looked at
+uint32_t  drawn = UINT32_MAX;    // messages the chat label was built from
+
+const char *const REPLIES[6] = {"OK", "Yes", "No", "On my way", "Call me", "Need help"};
 
 // ── Drivers ───────────────────────────────────────────────────────────────
 void flush(lv_disp_drv_t *drv, const lv_area_t *a, lv_color_t *px) {
@@ -117,6 +122,12 @@ void onHome(lv_event_t *)     { go(home()); }
 void onSignal(lv_event_t *)   { go(scrSignal); }
 void onList(lv_event_t *)     { go(scrList); }
 void render();
+void onChat(lv_event_t *) { go(scrChat); render(); }
+void onReplyOpen(lv_event_t *) { go(scrReply); }
+void onReplyPick(lv_event_t *e) {
+    hooks.reply(REPLIES[(intptr_t)lv_event_get_user_data(e)]);
+    go(scrChat);
+}
 void onRow(lv_event_t *e) {
     selected = rowGateway[(intptr_t)lv_event_get_user_data(e)];
     render();
@@ -229,6 +240,9 @@ void buildFace() {
     scrFace = makeScreen();
     faceLink = makeLabel(scrFace, "", &lv_font_montserrat_14, C_GOOD, LV_ALIGN_TOP_LEFT, 14, 16);
     faceBatt = makeBattery(scrFace);
+    lv_obj_t *mail = makeButton(scrFace, 56, 40, C_BG, onChat);
+    lv_obj_align(mail, LV_ALIGN_TOP_MID, 0, 4);
+    faceMsg = makeLabel(mail, LV_SYMBOL_ENVELOPE, &lv_font_montserrat_14, C_MUTED, LV_ALIGN_CENTER, 0, 0);
     faceTime = makeLabel(scrFace, "--:--", &lv_font_montserrat_48, C_TEXT, LV_ALIGN_CENTER, 0, -18);
     faceDate = makeLabel(scrFace, "", &lv_font_montserrat_14, C_MUTED, LV_ALIGN_CENTER, 0, 24);
 
@@ -238,6 +252,37 @@ void buildFace() {
     lv_obj_add_event_cb(pill, onList, LV_EVENT_CLICKED, nullptr);
     faceGw = makeLabel(pill, "", &lv_font_montserrat_14, C_TEXT, LV_ALIGN_LEFT_MID, 18, 0);
     faceRssi = makeLabel(pill, "", &lv_font_montserrat_14, C_GOOD, LV_ALIGN_RIGHT_MID, -18, 0);
+}
+
+void buildChat() {
+    scrChat = makeScreen();
+    makeHeader(scrChat, "Messages", onHome);
+
+    lv_obj_t *box = lv_obj_create(scrChat);      // scrolls through the history
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, 212, 108);
+    lv_obj_align(box, LV_ALIGN_TOP_MID, 0, 48);
+    lv_obj_set_scroll_dir(box, LV_DIR_VER);
+    chatText = makeLabel(box, "", &lv_font_montserrat_14, C_TEXT, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_width(chatText, 212);
+    lv_label_set_long_mode(chatText, LV_LABEL_LONG_WRAP);
+
+    chatStatus = makeLabel(scrChat, "", &lv_font_montserrat_12, C_WARN, LV_ALIGN_TOP_MID, 0, 162);
+    chatReply = makeTextButton(scrChat, "Reply", 212, C_ACCENT, 0x001018, onReplyOpen);
+    lv_obj_align(chatReply, LV_ALIGN_BOTTOM_MID, 0, -12);
+}
+
+void buildReply() {
+    scrReply = makeScreen();
+    makeHeader(scrReply, "Reply", onChat);
+    for (int i = 0; i < 6; i++) {
+        lv_obj_t *b = makeButton(scrReply, 104, 54, C_BUTTON, onReplyPick);
+        lv_obj_remove_event_cb(b, onReplyPick);
+        lv_obj_add_event_cb(b, onReplyPick, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_set_style_radius(b, 14, 0);
+        lv_obj_set_pos(b, 12 + (i % 2) * 112, 50 + (i / 2) * 62);
+        makeLabel(b, REPLIES[i], &lv_font_montserrat_14, C_TEXT, LV_ALIGN_CENTER, 0, 0);
+    }
 }
 
 void buildSignal() {
@@ -308,9 +353,10 @@ void buildNode() {
     scrNode = makeScreen();
     makeHeader(scrNode, "My node", onHome);
     nodeState = makeLabel(scrNode, "Joined", &lv_font_montserrat_22, C_GOOD, LV_ALIGN_TOP_LEFT, 14, 56);
-    nodeNext = makeRow(scrNode, "Next send", 96);
-    nodeSent = makeRow(scrNode, "Packets sent", 118);
-    nodeId   = makeRow(scrNode, "Node ID", 140);
+    nodeNext    = makeRow(scrNode, "Next send", 92);
+    nodeSent    = makeRow(scrNode, "Packets sent", 112);
+    nodeGateway = makeRow(scrNode, "Gateway", 132);
+    nodeId      = makeRow(scrNode, "Node ID", 152);
     lv_obj_t *b = makeTextButton(scrNode, "Leave network", 212, C_BUTTON, C_TEXT, onLeave);
     lv_obj_align(b, LV_ALIGN_BOTTOM_MID, 0, -12);
 }
@@ -354,6 +400,8 @@ void uiBegin(Adafruit_ST7789 &tft, const UiHooks &h, const UiSettings &settings)
     buildNode();
     buildSettings();
     buildList();
+    buildChat();
+    buildReply();
 
     lv_scr_load(scrSearch);
     hooks.setBacklight(cfg.brightnessPct);
@@ -451,12 +499,44 @@ void render() {
     lv_label_set_text(sigButton, m.joined ? "My node" : "Join network");
 
     // My node
-    lv_label_set_text(nodeState, m.radioAsleep ? "Paused" : "Joined");
-    setColor(nodeState, m.radioAsleep ? C_WARN : C_GOOD);
-    if (m.radioAsleep) lv_label_set_text(nodeNext, "--");
+    lv_label_set_text(nodeState, m.radioAsleep ? "Paused" : m.registered ? "Joined" : "Joining...");
+    setColor(nodeState, !m.radioAsleep && m.registered ? C_GOOD : C_WARN);
+    if (m.registered) lv_label_set_text_fmt(nodeGateway, "%04X", (unsigned)(m.parentId & 0xFFFFu));
+    else              lv_label_set_text(nodeGateway, "--");
+    if (m.radioAsleep || !m.registered) lv_label_set_text(nodeNext, "--");
     else lv_label_set_text_fmt(nodeNext, "in %u s", (unsigned)m.nextSendS);
     lv_label_set_text_fmt(nodeSent, "%u", (unsigned)m.sentCount);
     lv_label_set_text_fmt(nodeId, "%04X", (unsigned)(m.nodeId & 0xFFFFu));
+
+    // Messages
+    if (lv_scr_act() == scrChat) seen = m.received;
+    if (m.received > seen) {
+        lv_label_set_text_fmt(faceMsg, LV_SYMBOL_ENVELOPE " %u", (unsigned)(m.received - seen));
+        setColor(faceMsg, C_WARN);
+    } else {
+        lv_label_set_text(faceMsg, LV_SYMBOL_ENVELOPE);
+        setColor(faceMsg, C_MUTED);
+    }
+    if (m.received != drawn) {
+        drawn = m.received;
+        static char all[UI_MAX_MESSAGES * 96];
+        size_t used = 0;
+        all[0] = '\0';
+        for (int i = 0; i < m.messageCount && used < sizeof(all); i++) {
+            const UiMessage &msg = m.messages[i];
+            char when[8] = "--:--";
+            if (msg.utcS) snprintf(when, sizeof(when), "%02u:%02u",
+                                   (unsigned)(msg.utcS / 3600u % 24u), (unsigned)(msg.utcS / 60u % 60u));
+            used += snprintf(all + used, sizeof(all) - used, "%s  %04X\n%s\n\n",
+                             when, (unsigned)(msg.from & 0xFFFFu), msg.text);
+        }
+        lv_label_set_text(chatText, m.messageCount ? all : "No messages");
+    }
+    const char *why = !m.haveKey ? "No key (set it over USB)"
+                    : !m.registered ? "Join the network to reply" : nullptr;
+    lv_label_set_text(chatStatus, why ? why : m.sendStatus);
+    if (why) lv_obj_add_flag(chatReply, LV_OBJ_FLAG_HIDDEN);
+    else     lv_obj_clear_flag(chatReply, LV_OBJ_FLAG_HIDDEN);
 }
 
 }  // namespace

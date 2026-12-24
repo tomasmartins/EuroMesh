@@ -19,6 +19,14 @@ struct UiGateway {
     uint32_t ageS;           // since its last beacon
 };
 
+constexpr int      UI_MAX_MESSAGES = 5;
+
+struct UiMessage {
+    uint32_t    from;
+    uint32_t    utcS;        // 0 = sender had no clock
+    const char *text;
+};
+
 struct UiModel {
     bool     beaconSeen;     // at least one beacon since boot
     bool     linked;         // something is in range
@@ -29,7 +37,14 @@ struct UiModel {
     time_t   utc;            // 0 = not synchronised
     int      batteryPct;     // -1 = unknown
     bool     charging;
-    bool     joined;
+    bool     joined;         // Join tapped
+    bool     registered;     // a gateway accepted us
+    uint32_t parentId;       // that gateway
+    bool     haveKey;        // chat key is set
+    uint32_t received;       // messages ever received
+    UiMessage messages[UI_MAX_MESSAGES];   // newest first
+    int      messageCount;
+    const char *sendStatus;  // state of the last reply, "" if none
     uint32_t nextSendS;
     uint32_t sentCount;
     uint32_t nodeId;
@@ -46,6 +61,7 @@ struct UiHooks {
     void (*setBacklight)(uint8_t pct);             // 0 = off
     void (*haptic)();
     void (*setJoined)(bool joined);
+    bool (*reply)(const char *text);               // false = cannot send now
     void (*saveSettings)(const UiSettings &s);
 };
 

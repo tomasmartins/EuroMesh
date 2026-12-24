@@ -13,21 +13,22 @@
  *         net_flags byte that signals whether the registration window is open.
  *
  * Slot 1: Unregistered downstream nodes contend via CSMA/CAD.  The relay
- *         opens a receive window (nodes_relay_open_reg_window) and unicasts
- *         a REG_RESPONSE to each valid SUBSCRIPTION request.
- *         Simultaneously, if this relay is unregistered upstream (e.g., the
- *         gateway has not yet been heard), reg_ctx_tick() fires a SUBSCRIPTION
- *         toward the best known gateway.
+ *         keeps receiving and unicasts a REG_RESPONSE to each SUBSCRIPTION
+ *         addressed to it.
  *
- * Inter-frame: continuous CSMA/CAD receive loop dispatching:
- *   BEACON       → time_sync_handle_beacon + nb_table_update
+ * Upstream registration: a beacon from an eligible parent arms a SUBSCRIPTION
+ * 1.5-3.5 s later, sent by reg_ctx_poll().
+ *
+ * Receive loop dispatch:
+ *   BEACON       → time_sync + nb_table_update + reg_ctx_tick
  *   REG_RESPONSE → reg_ctx_handle_response (upstream registration)
- *   SUBSCRIPTION → reg_relay_handle_request (late arrivals outside window)
- *   ACK          → retry_on_ack
+ *   SUBSCRIPTION → reg_relay_handle_request
+ *   ACK          → retry_on_ack, or forward
  *   TIME_REQ     → build + unicast TIME_RESP (relay acts as time server)
  *   TIME_RESP    → time_twoway_compute + time_sync_apply_twoway
- *   DATA         → dedup + ACK + forward / application dispatch
- *   NEIGHBOUR_ADV→ (reserved for future parsing)
+ *   DATA         → NAK UNSUPPORTED if for us, else forward (routing.c)
+ *   NEIGHBOUR_ADV→ routing table, forward
+ *   LOCATION_ADV → forward
  */
 
 #include "stm32f4xx_hal.h"
@@ -39,12 +40,13 @@
 #include "emesh_frame.h"
 #include "emesh_node_caps.h"
 #include "emesh_packet_types.h"
-#include "frame_queue.h"
 #include "gps_pps.h"
+#include "neighbour_adv.h"
 #include "neighbour_table.h"
 #include "nodes.h"
 #include "registration.h"
 #include "retry.h"
+#include "routing.h"
 #include "sx1276.h"
 #include "tdma.h"
 #include "time_sync.h"
@@ -108,7 +110,7 @@ typedef enum {
 #define GATEWAY_LOST_TIMEOUT_MS       (3U * TDMA_SUPERFRAME_PERIOD_MS)   /* 180 s */
 
 /* Age-out periods — expressed as multiples of the super-frame period. */
-#define NODE_MAX_AGE_MS  (3U * TDMA_SUPERFRAME_PERIOD_MS)   /* 3 min */
+#define NODE_MAX_AGE_MS  (25U * TDMA_SUPERFRAME_PERIOD_MS)  /* 25 min */
 #define NB_MAX_AGE_MS    (5U * TDMA_SUPERFRAME_PERIOD_MS)   /* 5 min */
 
 /*
@@ -116,6 +118,10 @@ typedef enum {
  * ensure the beacon goes out on time.
  */
 #define BEACON_GUARD_MS  100U
+
+#define NB_ADV_PERIOD_MS     240000U
+#define REPLY_DELAY_MS       40U     /* let the other radio get back to RX */
+#define TIME_REQ_TIMEOUT_MS  10000U
 
 /* Sentinel: no pending upstream TIME_REQ. */
 #define TIME_REQ_SEQ_NONE  0U
@@ -141,13 +147,20 @@ static reg_ctx_t     g_upstream_ctx;
 static dedup_table_t g_dedup;
 static nb_table_t    g_nb_table;
 static retry_table_t g_retry;
+static route_table_t g_routes;
+static route_queue_t g_fwd_queue;
 
 /* Pending two-way time-sync exchange. */
 static uint16_t g_time_req_seq   = TIME_REQ_SEQ_NONE;
 static uint64_t g_time_req_t1_ms = 0U;   /* our UTC when TIME_REQ was sent */
 
-/* Global outbound sequence counter. */
+static uint32_t g_time_req_sent_ms = 0U;
+
+/* One sequence counter for every frame this relay originates. */
 static uint16_t g_tx_seq = 0U;
+
+static uint32_t g_last_beacon_ms = 0U;
+static uint32_t g_last_nb_adv_ms = 0U;
 
 /* ── Relay mode state ─────────────────────────────────────────────────────── */
 static relay_mode_t g_relay_mode             = RELAY_MODE_SEARCHING;
@@ -168,15 +181,157 @@ static void handle_rx_frame(uint32_t my_id,
                             uint32_t now_ms);
 static bool try_receive_frame(uint32_t my_id, uint32_t now_ms);
 static void try_send_time_req(uint32_t my_id, uint32_t now_ms);
+static uint16_t next_seq(void);
 
 /* ── Internal helpers ─────────────────────────────────────────────────────── */
 
-/* Block until target_ms (wrap-around-safe via signed comparison). */
-static void wait_until_ms(uint32_t target_ms)
+static uint16_t next_seq(void)
 {
-    while ((int32_t)(target_ms - HAL_GetTick()) > 0) {
-        HAL_Delay(1);
+    if (++g_tx_seq == TIME_REQ_SEQ_NONE) {
+        ++g_tx_seq;
     }
+    return g_tx_seq;
+}
+
+static uint32_t relay_rand(void)
+{
+    g_mac.prng_state = g_mac.prng_state * 1664525U + 1013904223U;
+    return g_mac.prng_state >> 8;
+}
+
+/* True if a frame of this size may start now without hitting the beacons. */
+static bool phase_clear(uint8_t payload_len)
+{
+    return !g_time_sync.utc_valid
+           || emesh_phase_ok(time_sync_now_utc_ms(&g_time_sync),
+                             emesh_airtime_us((uint8_t)(payload_len
+                                              + EMESH_FRAME_HEADER_SIZE)));
+}
+
+/*
+ * A parent is a root (stratum 0) or a node that itself has an upstream, so
+ * that two standalone relays never adopt each other.
+ */
+static bool is_eligible_parent(const beacon_payload_t *bp)
+{
+    bool has_upstream = (bp->telem_flags & BEACON_TELEM_FLAG_RSSI) != 0U
+                        && bp->upstream_rssi_dbm != (int8_t)-128;
+
+    if (bp->stratum != EMESH_STRATUM_GPS
+            && (bp->stratum == EMESH_STRATUM_UNKNOWN || !has_upstream)) {
+        return false;
+    }
+    return g_relay_mode != RELAY_MODE_SYNCED
+           || bp->stratum < g_time_sync.stratum;
+}
+
+/* NAK a DATA frame addressed to us: there is no application here. */
+static void send_nak(uint32_t my_id, const emesh_frame_header_t *hdr)
+{
+    emesh_ack_packet_t   ack = {0};
+    emesh_frame_header_t ack_hdr = {0};
+    uint8_t              buf[8];
+    size_t               len = 0U;
+
+    ack.flags      = EMESH_ACK_FLAG_NAK;
+    ack.acked_seq  = hdr->seq;
+    ack.nak_reason = EMESH_NAK_UNSUPPORTED;
+    if (!emesh_ack_encode(&ack, buf, sizeof(buf), &len)) {
+        return;
+    }
+    ack_hdr.type    = EMESH_PACKET_TYPE_ACK;
+    ack_hdr.flags   = EMESH_FRAME_FLAG_NAK;
+    /* hops travelled + 1 */
+    ack_hdr.ttl     = (hdr->ttl >= 1U && hdr->ttl <= EMESH_FRAME_DEFAULT_TTL)
+                      ? (uint8_t)(EMESH_FRAME_DEFAULT_TTL + 1U - hdr->ttl)
+                      : EMESH_FRAME_DEFAULT_TTL;
+    ack_hdr.src_id  = my_id;
+    ack_hdr.dest_id = hdr->src_id;
+    ack_hdr.seq     = next_seq();
+    ack_hdr.op      = EMESH_OP(EMESH_OP_CLASS_MESH, 0x00U);
+    ack_hdr.length  = (uint8_t)len;
+    HAL_Delay(REPLY_DELAY_MS);
+    (void)csma_mac_send(&g_mac, &ack_hdr, buf, (uint8_t)len);
+}
+
+/* Queue a frame for re-flooding if routing.c says so. */
+static void try_forward(uint32_t my_id,
+                        const emesh_frame_header_t *hdr,
+                        const uint8_t *payload, uint8_t payload_len,
+                        uint32_t now_ms)
+{
+    route_decision_t d;
+
+    d = route_decide(&g_routes, hdr, my_id,
+                     nb_table_find(&g_nb_table, hdr->dest_id) != NULL,
+                     now_ms, relay_rand());
+    if (d.forward) {
+        (void)route_queue_push(&g_fwd_queue, hdr, payload, payload_len,
+                               now_ms + d.delay_ms);
+    }
+}
+
+/* Send at most one queued forward that is due. */
+static void forward_due(uint32_t now_ms)
+{
+    route_fwd_t         *f = route_queue_due(&g_fwd_queue, now_ms);
+    emesh_frame_header_t fwd;
+
+    if (f == NULL) {
+        return;
+    }
+    if (f->hdr.type != EMESH_PACKET_TYPE_ACK && !phase_clear(f->hdr.length)) {
+        return;   /* wait for the beacon window to pass */
+    }
+    fwd = f->hdr;
+    fwd.ttl--;
+    (void)csma_mac_send(&g_mac, &fwd, f->payload, fwd.length);
+    f->used = false;
+}
+
+static void try_send_nb_adv(uint32_t my_id, uint32_t now_ms)
+{
+    nb_adv_payload_t     adv;
+    emesh_frame_header_t hdr;
+    uint8_t              payload[NB_ADV_MAX_PAYLOAD];
+    uint8_t              len;
+    uint8_t              i;
+
+    if ((now_ms - g_last_nb_adv_ms) < NB_ADV_PERIOD_MS) {
+        return;
+    }
+    memset(&adv, 0, sizeof(adv));
+    for (i = 0U; i < g_nb_table.count && i < NB_ADV_MAX_ENTRIES; ++i) {
+        const nb_entry_t *e = &g_nb_table.entries[i];
+
+        adv.entries[i].node_id  = e->node_id;
+        adv.entries[i].rssi_dbm = (int8_t)(e->rssi_dbm < -128 ? -128
+                                  : e->rssi_dbm > 127 ? 127 : e->rssi_dbm);
+        adv.entries[i].snr_db   = e->snr_db;
+        adv.entries[i].tier     = e->tier;
+        adv.entries[i].stratum  = e->stratum;
+    }
+    adv.entry_count = i;
+    len = nb_adv_encode(&adv, payload, sizeof(payload));
+    if (i == 0U || len == 0U) {
+        g_last_nb_adv_ms = now_ms;
+        return;
+    }
+    if (!phase_clear(len)) {
+        return;
+    }
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.type    = EMESH_PACKET_TYPE_NEIGHBOUR_ADV;
+    hdr.flags   = EMESH_FRAME_FLAG_BROADCAST;
+    hdr.ttl     = 1U;
+    hdr.src_id  = my_id;
+    hdr.dest_id = EMESH_DEST_BROADCAST;
+    hdr.seq     = next_seq();
+    hdr.op      = EMESH_OP_MESH_NB_ADV;
+    hdr.length  = len;
+    (void)csma_mac_send(&g_mac, &hdr, payload, len);
+    g_last_nb_adv_ms = now_ms;
 }
 
 /*
@@ -219,13 +374,12 @@ static void build_and_send_beacon(uint32_t my_id, bool reg_window_open)
     }
 
     memset(&hdr, 0, sizeof(hdr));
-    g_tx_seq++;
     hdr.type    = EMESH_PACKET_TYPE_BEACON;
     hdr.flags   = EMESH_FRAME_FLAG_BROADCAST;
     hdr.ttl     = 1U;
     hdr.src_id  = my_id;
     hdr.dest_id = EMESH_DEST_BROADCAST;
-    hdr.seq     = g_tx_seq;
+    hdr.seq     = next_seq();
     hdr.op      = EMESH_OP_MESH_BEACON;
     hdr.length  = payload_len;
 
@@ -257,6 +411,7 @@ static void handle_time_req(uint32_t my_id,
         return;
     }
 
+    HAL_Delay(REPLY_DELAY_MS);
     resp.req_seq = req.req_seq;
     resp.t1_ms   = 0U;                               /* filled in by node */
     resp.t2_ms   = time_sync_now_utc_ms(&g_time_sync); /* UTC at ~RX      */
@@ -268,13 +423,12 @@ static void handle_time_req(uint32_t my_id,
     }
 
     memset(&resp_hdr, 0, sizeof(resp_hdr));
-    g_tx_seq++;
     resp_hdr.type    = EMESH_PACKET_TYPE_TIME_RESP;
     resp_hdr.flags   = 0U;
     resp_hdr.ttl     = 1U;
     resp_hdr.src_id  = my_id;
     resp_hdr.dest_id = req_hdr->src_id;
-    resp_hdr.seq     = g_tx_seq;
+    resp_hdr.seq     = next_seq();
     resp_hdr.op      = EMESH_OP_MESH_TIME_RESP;
     resp_hdr.length  = resp_len;
 
@@ -287,26 +441,25 @@ static void handle_time_req(uint32_t my_id,
  */
 static void try_send_time_req(uint32_t my_id, uint32_t now_ms)
 {
-    const nb_entry_t    *best;
     time_req_t           req;
     uint8_t              payload[TIME_REQ_PAYLOAD_SIZE];
     uint8_t              payload_len;
     emesh_frame_header_t hdr;
 
     if (g_time_req_seq != TIME_REQ_SEQ_NONE) {
-        return; /* exchange already in progress */
+        if ((now_ms - g_time_req_sent_ms) < TIME_REQ_TIMEOUT_MS) {
+            return; /* exchange already in progress */
+        }
+        g_time_req_seq = TIME_REQ_SEQ_NONE;   /* lost */
     }
-    if (!time_sync_needs_resync(&g_time_sync, now_ms)) {
+    /* Only our registered parent is a time source. */
+    if (g_relay_mode != RELAY_MODE_SYNCED
+            || !time_sync_needs_resync(&g_time_sync, now_ms)
+            || (now_ms - g_time_req_sent_ms) < TIME_REQ_TIMEOUT_MS) {
         return;
     }
 
-    best = nb_table_best(&g_nb_table, EMESH_NODE_TIER_RELAY);
-    if (best == NULL) {
-        return; /* no known upstream neighbour */
-    }
-
-    g_tx_seq++;
-    req.req_seq = g_tx_seq;
+    req.req_seq = next_seq();
     payload_len = time_req_encode(&req, payload, sizeof(payload));
     if (payload_len == 0U) {
         return;
@@ -317,14 +470,15 @@ static void try_send_time_req(uint32_t my_id, uint32_t now_ms)
     hdr.flags   = 0U;
     hdr.ttl     = 1U;
     hdr.src_id  = my_id;
-    hdr.dest_id = best->node_id;
-    hdr.seq     = g_tx_seq;
+    hdr.dest_id = g_upstream_ctx.parent_id;
+    hdr.seq     = req.req_seq;
     hdr.op      = EMESH_OP_MESH_TIME_REQ;
     hdr.length  = payload_len;
 
+    g_time_req_sent_ms = now_ms;
+    g_time_req_t1_ms   = time_sync_now_utc_ms(&g_time_sync);
     if (csma_mac_send(&g_mac, &hdr, payload, payload_len) == HAL_OK) {
-        g_time_req_seq   = g_tx_seq;
-        g_time_req_t1_ms = time_sync_now_utc_ms(&g_time_sync);
+        g_time_req_seq = req.req_seq;
     }
 }
 
@@ -388,8 +542,22 @@ static void relay_mode_update(uint32_t now_ms)
          */
         if ((now_ms - g_last_upstream_heard_ms) >= GATEWAY_LOST_TIMEOUT_MS) {
             g_relay_mode = RELAY_MODE_STANDALONE;
+            /* Forget the registration and take the root slot again. */
+            reg_ctx_init(&g_upstream_ctx, MY_CAPABILITY);
+            g_relay.my_beacon_slot  = TDMA_GATEWAY_SLOT_INDEX;
+            g_relay.next_relay_slot = TDMA_GATEWAY_SLOT_INDEX + 1U;
         }
         break;
+    }
+
+    if (g_relay_mode == RELAY_MODE_SYNCED
+            && g_upstream_ctx.beacon_slot < TDMA_MAX_BEACON_SLOTS
+            && g_relay.my_beacon_slot != g_upstream_ctx.beacon_slot) {
+        g_relay.my_beacon_slot  = g_upstream_ctx.beacon_slot;
+        g_relay.next_relay_slot = (uint8_t)(g_upstream_ctx.beacon_slot + 1U);
+    }
+    if (g_time_sync.utc_valid) {
+        g_relay.local_stratum = g_time_sync.stratum;
     }
 }
 
@@ -402,21 +570,41 @@ static void handle_rx_frame(uint32_t my_id,
                             const sx1276_rx_metadata_t *meta,
                             uint32_t now_ms)
 {
-    /* ── Passive neighbour update — every received frame ─────────────────── */
-    nb_table_update(&g_nb_table,
-                    hdr->src_id,
-                    meta->rssi_dbm,
-                    meta->snr_db,
-                    0U,                   /* tier refined below per packet type */
-                    EMESH_STRATUM_UNKNOWN,
-                    now_ms);
+    bool direct;
 
-    /* ── Deduplication — skip for beacons and ACKs (always process) ──────── */
-    if (hdr->type != EMESH_PACKET_TYPE_BEACON &&
-        hdr->type != EMESH_PACKET_TYPE_ACK) {
-        if (dedup_is_duplicate(&g_dedup, hdr->src_id, hdr->seq, now_ms)) {
-            return;
+    if (hdr->src_id == 0U || hdr->src_id == my_id) {
+        return;   /* nothing to learn from an echo of ourselves */
+    }
+
+    /* ── Passive neighbour update — only frames heard from the sender ────── */
+    direct = hdr->type == EMESH_PACKET_TYPE_BEACON
+             || hdr->type == EMESH_PACKET_TYPE_SUBSCRIPTION
+             || hdr->type == EMESH_PACKET_TYPE_REG_RESPONSE
+             || hdr->type == EMESH_PACKET_TYPE_TIME_REQ
+             || hdr->type == EMESH_PACKET_TYPE_TIME_RESP
+             || hdr->ttl == EMESH_FRAME_DEFAULT_TTL;
+    if (direct) {
+        nb_table_update(&g_nb_table,
+                        hdr->src_id,
+                        meta->rssi_dbm,
+                        meta->snr_db,
+                        0U,                   /* tier: unknown here */
+                        EMESH_STRATUM_UNKNOWN,
+                        now_ms);
+    }
+    reg_relay_touch(&g_relay, hdr->src_id, now_ms);
+    route_queue_overheard(&g_fwd_queue, hdr);
+
+    /* ── Deduplication — beacons are always processed ────────────────────── */
+    if (hdr->type != EMESH_PACKET_TYPE_BEACON
+            && dedup_is_duplicate(&g_dedup, hdr->src_id, hdr->type,
+                                  hdr->seq, now_ms)) {
+        /* A repeated request means our answer was lost: answer again. */
+        if (hdr->type == EMESH_PACKET_TYPE_DATA && hdr->dest_id == my_id
+                && (hdr->flags & EMESH_FRAME_FLAG_ACK_REQUEST) != 0U) {
+            send_nak(my_id, hdr);
         }
+        return;
     }
 
     switch (hdr->type) {
@@ -425,61 +613,58 @@ static void handle_rx_frame(uint32_t my_id,
     case EMESH_PACKET_TYPE_BEACON: {
         bool             sync_req = (hdr->flags & EMESH_FRAME_FLAG_TIME_SYNC) != 0U;
         beacon_payload_t bp;
+        int8_t           rssi;
+        bool             eligible;
+
+        if (!beacon_payload_decode(payload, payload_len, &bp)) {
+            break;
+        }
+        nb_table_update(&g_nb_table,
+                        hdr->src_id,
+                        meta->rssi_dbm,
+                        meta->snr_db,
+                        EMESH_NODE_TIER_RELAY, /* beacon senders are >= relay */
+                        bp.stratum,
+                        now_ms);
+
+        rssi     = (int8_t)(meta->rssi_dbm < -127 ? -127
+                            : meta->rssi_dbm > 127 ? 127 : meta->rssi_dbm);
+        eligible = is_eligible_parent(&bp);
+
+        if (g_relay_mode == RELAY_MODE_SYNCED
+                && hdr->src_id == g_upstream_ctx.parent_id) {
+            g_last_upstream_heard_ms     = now_ms;
+            g_upstream_ctx.best_rssi_dbm = rssi;
+        }
+        if (!eligible) {
+            break;   /* neither its time nor its service is wanted */
+        }
 
         /* payload[0] = type byte; time_sync_handle_beacon wants payload[1..]. */
-        if (payload_len > 1U) {
-            time_sync_handle_beacon(&g_time_sync, &payload[1],
-                                    (uint8_t)(payload_len - 1U), sync_req);
-        }
+        time_sync_handle_beacon(&g_time_sync, &payload[1],
+                                (uint8_t)(payload_len - 1U), sync_req);
 
-        /* Refine the neighbour entry with stratum from the decoded beacon. */
-        if (beacon_payload_decode(payload, payload_len, &bp)) {
-            nb_table_update(&g_nb_table,
-                            hdr->src_id,
-                            meta->rssi_dbm,
-                            meta->snr_db,
-                            EMESH_NODE_TIER_RELAY, /* beacon senders are >= relay */
-                            bp.stratum,
-                            now_ms);
-
-            /*
-             * Track the last time we heard from a higher-quality (lower-
-             * stratum) upstream source.  Used by relay_mode_update() to
-             * detect gateway loss in RELAY_MODE_SYNCED.
-             */
-            if (bp.stratum < g_time_sync.stratum) {
-                g_last_upstream_heard_ms = now_ms;
-            }
-
-            /*
-             * Feed the beacon into the upstream registration state machine so
-             * that reg_ctx_tick() knows the best parent RSSI and stratum.
-             * reg_slot_start_ms = 0 here because we are not in the reg slot;
-             * the actual slot start is supplied in the super-frame loop below.
-             */
-            reg_ctx_tick(&g_upstream_ctx, &g_mac, my_id,
-                         (bp.net_flags & BEACON_NET_FLAG_REG_OPEN) != 0U,
-                         0U,
-                         meta->rssi_dbm,
-                         hdr->src_id,
-                         bp.stratum,
-                         now_ms);
-        }
+        reg_ctx_tick(&g_upstream_ctx,
+                     (bp.net_flags & BEACON_NET_FLAG_REG_OPEN) != 0U,
+                     now_ms + 1500U + relay_rand() % 2000U,
+                     rssi,
+                     hdr->src_id,
+                     bp.stratum);
         break;
     }
 
-    /* ── ACK ──────────────────────────────────────────────────────────────── */
+    /* ── ACK / NAK ────────────────────────────────────────────────────────── */
     case EMESH_PACKET_TYPE_ACK: {
-        uint16_t acked_seq;
-        if (!emesh_frame_is_for_me(hdr, my_id)) {
+        emesh_ack_packet_t ack;
+
+        if (hdr->dest_id != my_id) {
+            try_forward(my_id, hdr, payload, payload_len, now_ms);
             break;
         }
-        /* acked_seq lives at payload[1..2] (after the type byte). */
-        if (payload_len < 3U) {
-            break;
+        /* A NAK also ends the retries. */
+        if (emesh_ack_decode(&ack, payload, payload_len, NULL)) {
+            (void)retry_on_ack(&g_retry, hdr->src_id, ack.acked_seq);
         }
-        acked_seq = (uint16_t)payload[1] | ((uint16_t)payload[2] << 8);
-        (void)retry_on_ack(&g_retry, hdr->src_id, acked_seq);
         break;
     }
 
@@ -543,49 +728,27 @@ static void handle_rx_frame(uint32_t my_id,
     }
 
     /* ── DATA (application payload) ──────────────────────────────────────── */
-    case EMESH_PACKET_TYPE_DATA: {
-        if (!emesh_frame_is_for_me(hdr, my_id)) {
-            /* Forward with decremented TTL if the frame has hops remaining. */
-            if (hdr->ttl > 1U) {
-                emesh_frame_header_t fwd = *hdr;
-                fwd.ttl--;
-                (void)csma_mac_send(&g_mac, &fwd, payload, payload_len);
-            }
-            break;
+    case EMESH_PACKET_TYPE_DATA:
+        if (hdr->dest_id != my_id) {
+            try_forward(my_id, hdr, payload, payload_len, now_ms);
+        } else if ((hdr->flags & EMESH_FRAME_FLAG_ACK_REQUEST) != 0U) {
+            send_nak(my_id, hdr);
         }
+        break;
 
-        /* Send ACK if requested. */
-        if ((hdr->flags & EMESH_FRAME_FLAG_ACK_REQUEST) != 0U) {
-            emesh_ack_packet_t   ack_pkt  = {0};
-            uint8_t              ack_buf[8];
-            size_t               ack_len  = 0U;
-            emesh_frame_header_t ack_hdr  = {0};
+    /* ── NEIGHBOUR_ADV (peer advertises its link-quality view) ──────────── */
+    case EMESH_PACKET_TYPE_NEIGHBOUR_ADV: {
+        nb_adv_payload_t adv;
 
-            ack_pkt.acked_seq = hdr->seq;
-            if (emesh_ack_encode(&ack_pkt, ack_buf, sizeof(ack_buf), &ack_len)) {
-                g_tx_seq++;
-                ack_hdr.type    = EMESH_PACKET_TYPE_ACK;
-                ack_hdr.flags   = 0U;
-                ack_hdr.ttl     = 1U;
-                ack_hdr.src_id  = my_id;
-                ack_hdr.dest_id = hdr->src_id;
-                ack_hdr.seq     = g_tx_seq;
-                ack_hdr.op      = EMESH_OP(EMESH_OP_CLASS_MESH, 0x00U);
-                ack_hdr.length  = (uint8_t)ack_len;
-                (void)csma_mac_send(&g_mac, &ack_hdr, ack_buf, (uint8_t)ack_len);
-            }
+        if (nb_adv_decode(payload, payload_len, &adv)) {
+            route_on_adv(&g_routes, hdr->src_id, &adv, now_ms);
+            try_forward(my_id, hdr, payload, payload_len, now_ms);
         }
-
-        /* Application payload available in payload[0..payload_len-1].
-         * Extend here with application-specific dispatch. */
         break;
     }
 
-    /* ── NEIGHBOUR_ADV (peer advertises its link-quality view) ──────────── */
-    case EMESH_PACKET_TYPE_NEIGHBOUR_ADV:
-        /* The sender is already captured via the passive update at entry.
-         * Full advertisement parsing (updating our table with their view)
-         * can be added when neighbour routing is implemented. */
+    case EMESH_PACKET_TYPE_LOCATION_ADV:
+        try_forward(my_id, hdr, payload, payload_len, now_ms);
         break;
 
     default:
@@ -614,7 +777,10 @@ static bool try_receive_frame(uint32_t my_id, uint32_t now_ms)
     }
 
     emesh_frame_decode_header(rx_buf, &hdr);
-    payload_len = (uint8_t)(rx_len - EMESH_FRAME_HEADER_SIZE);
+    if (hdr.length > rx_len - EMESH_FRAME_HEADER_SIZE) {
+        return false;   /* truncated */
+    }
+    payload_len = hdr.length;
 
     handle_rx_frame(my_id, &hdr,
                     &rx_buf[EMESH_FRAME_HEADER_SIZE], payload_len,
@@ -664,6 +830,16 @@ int main(void)
                   /* backoff_min_ms = */ 20U,
                   /* backoff_max_ms = */ 200U,
                   /* max_attempts   = */ 5U);
+    /* Relays powered up together must not share a jitter sequence. */
+    g_mac.prng_state ^= my_id;
+
+    /* Random start: a restart must not reuse numbers others still remember. */
+    g_tx_seq = (uint16_t)(relay_rand() ^ HAL_GetTick());
+
+    g_relay_mode             = RELAY_MODE_SEARCHING;
+    g_time_req_seq           = TIME_REQ_SEQ_NONE;
+    g_time_req_sent_ms       = HAL_GetTick() - TIME_REQ_TIMEOUT_MS;
+    g_last_upstream_heard_ms = 0U;
 
     /* ── Protocol modules ─────────────────────────────────────────────────── */
     time_sync_init(&g_time_sync, TIME_SYNC_TIMEOUT_MS, TIME_SYNC_MAX_SKEW_MS);
@@ -671,21 +847,23 @@ int main(void)
     /*
      * In standalone mode the relay acts as the root (gateway-equivalent) and
      * occupies TDMA slot 0.  Once it registers with a gateway the gateway
-     * will assign a different slot via REG_RESPONSE; the slot is then stored
-     * in g_upstream_ctx and applied to g_relay.my_beacon_slot before the next
-     * super-frame (see relay_mode_update / RELAY_MODE_SYNCED transition).
+     * will assign a different slot via REG_RESPONSE; the slot is stored in
+     * g_upstream_ctx and applied by relay_mode_update() while SYNCED.
      */
     reg_relay_init(&g_relay,
                    /* pan_id          = */ (uint16_t)(my_id & 0xFFFFU),
                    /* local_stratum   = */ EMESH_STRATUM_UNKNOWN,
                    /* nb_adv_interval = */ 30U,
-                   /* my_beacon_slot  = */ TDMA_GATEWAY_SLOT_INDEX);
+                   /* my_beacon_slot  = */ TDMA_GATEWAY_SLOT_INDEX,
+                   /* tx_seq          = */ &g_tx_seq);
 
     reg_ctx_init(&g_upstream_ctx, MY_CAPABILITY);
 
     dedup_init(&g_dedup);
     nb_table_init(&g_nb_table);
     retry_init(&g_retry);
+    route_init(&g_routes);
+    route_queue_init(&g_fwd_queue);
 
     /* ── GPS / PPS ─────────────────────────────────────────────────────────── */
     /*
@@ -697,124 +875,61 @@ int main(void)
     gps_pps_init(&g_gps);
 #endif
 
-    g_boot_tick_ms = HAL_GetTick();
+    g_boot_tick_ms   = HAL_GetTick();
+    g_last_beacon_ms = g_boot_tick_ms;
+    g_last_nb_adv_ms = g_boot_tick_ms;
 
     /* ═══════════════════════════════════════════════════════════════════════
-     * Super-frame loop
+     * Main loop: receive all the time, beacon once per super-frame
      * ═══════════════════════════════════════════════════════════════════════ */
     while (1) {
         uint32_t now_ms;
-        uint32_t beacon_start_ms;
-        uint32_t reg_slot_start_ms;
-        uint32_t next_beacon_ms;
-        uint32_t failed_dest;
+        uint32_t beacon_at_ms;
+        uint32_t failed_dest = 0U;
 
-        now_ms          = HAL_GetTick();
-        /*
-         * Schedule the next beacon on this relay's own TDMA slot.
-         * In standalone mode my_beacon_slot == TDMA_GATEWAY_SLOT_INDEX (0).
-         * After a successful gateway registration the slot is updated to the
-         * value assigned in the REG_RESPONSE beacon_slot field.
-         */
-        beacon_start_ms = tdma_next_slot_ms(now_ms, g_relay.my_beacon_slot);
-
-        /* ── 0. Update relay operational mode ────────────────────────────── */
+        now_ms = HAL_GetTick();
         relay_mode_update(now_ms);
 
-        /* ── 1. Wait for the beacon slot ──────────────────────────────────── */
-        wait_until_ms(beacon_start_ms);
+        /* Super-frames follow the UTC minute once we have a clock. */
+        beacon_at_ms = g_time_sync.utc_valid
+            ? tdma_next_beacon_utc_ms(now_ms,
+                                      time_sync_now_utc_ms(&g_time_sync),
+                                      g_relay.my_beacon_slot, g_last_beacon_ms)
+            : g_last_beacon_ms + TDMA_SUPERFRAME_PERIOD_MS;
 
-        /* ── 2. Broadcast beacon ──────────────────────────────────────────── */
-        build_and_send_beacon(my_id, /* reg_window_open = */ true);
+        if ((int32_t)(beacon_at_ms - now_ms) <= 0) {
+            build_and_send_beacon(my_id, /* reg_window_open = */ true);
+            g_last_beacon_ms = now_ms;
 
-        /* ── 3. Drive upstream registration ──────────────────────────────── */
-        /*
-         * If this relay has not yet registered with a gateway, send a
-         * SUBSCRIPTION at the start of the registration slot.
-         * We pass the best upstream neighbour's RSSI/stratum from the
-         * neighbour table so the state machine can pick the best parent.
-         */
-        reg_slot_start_ms = tdma_reg_window_start_ms(beacon_start_ms);
-        {
-            const nb_entry_t *best_upstream;
-            int8_t            best_rssi    = -128;
-            uint32_t          parent_id    = 0U;
-            uint8_t           parent_strat = EMESH_STRATUM_UNKNOWN;
+            /* Rest of the beacon slots plus the registration slot. */
+            nodes_relay_open_reg_window(&g_relay, &g_mac, &g_radio, my_id,
+                                        TDMA_BEACON_WINDOW_MS + TDMA_REG_SLOT_MS,
+                                        handle_rx_frame);
 
-            best_upstream = nb_table_best(&g_nb_table, EMESH_NODE_TIER_RELAY);
-            if (best_upstream != NULL) {
-                /* Clamp rssi_dbm to int8_t range. */
-                best_rssi    = (best_upstream->rssi_dbm >= -128)
-                               ? (int8_t)best_upstream->rssi_dbm
-                               : (int8_t)(-128);
-                parent_id    = best_upstream->node_id;
-                parent_strat = best_upstream->stratum;
-            }
-
-            reg_ctx_tick(&g_upstream_ctx, &g_mac, my_id,
-                         /* reg_window_open  = */ true,
-                         reg_slot_start_ms,
-                         best_rssi,
-                         parent_id,
-                         parent_strat,
-                         HAL_GetTick());
-        }
-
-        /* ── 4. Open the registration window for downstream nodes ─────────── */
-        wait_until_ms(reg_slot_start_ms);
-        nodes_relay_open_reg_window(&g_relay, &g_mac, &g_radio,
-                                    my_id, TDMA_REG_SLOT_MS);
-
-        /* ── 5. Per-super-frame maintenance ─────────────────────────────────
-         *
-         * Expire stale node and neighbour entries.
-         * Propagate our current stratum into the relay registry so that
-         * REG_RESPONSEs carry an up-to-date stratum.
-         */
-        now_ms = HAL_GetTick();
-        nodes_relay_expire(&g_relay, now_ms, NODE_MAX_AGE_MS);
-        nb_table_expire(&g_nb_table, now_ms, NB_MAX_AGE_MS);
-
-        if (g_time_sync.utc_valid) {
-            g_relay.local_stratum = g_time_sync.stratum;
-        }
-
-        /* ── 6. Inter-frame: CSMA/CAD RX until the next beacon slot ─────────
-         *
-         * Leave BEACON_GUARD_MS of headroom so the next iteration's
-         * build_and_send_beacon() fires on time.
-         */
-        next_beacon_ms = tdma_next_beacon_ms(HAL_GetTick());
-
-        while ((int32_t)((next_beacon_ms - BEACON_GUARD_MS) - HAL_GetTick()) > 0) {
             now_ms = HAL_GetTick();
+            nodes_relay_expire(&g_relay, now_ms, NODE_MAX_AGE_MS);
+            nb_table_expire(&g_nb_table, now_ms, NB_MAX_AGE_MS);
+            continue;
+        }
 
+        /* Start nothing new just before our beacon, but keep listening: the
+         * parent's slot is right before ours. */
+        if ((beacon_at_ms - now_ms) > BEACON_GUARD_MS) {
             /* Drive the ACK/retry state machine. */
-            failed_dest = 0U;
             retry_tick(&g_retry, &g_mac, now_ms, &failed_dest);
-            if (failed_dest != 0U) {
-                /* Delivery failed — caller can hook application logic here
-                 * (e.g., evict the unreachable neighbour, raise an alarm). */
-                (void)failed_dest;
-            }
-
-            /* Initiate two-way clock sync if due. */
+            reg_ctx_poll(&g_upstream_ctx, &g_mac, my_id, &g_tx_seq, now_ms);
             try_send_time_req(my_id, now_ms);
+            try_send_nb_adv(my_id, now_ms);
+            forward_due(now_ms);
+        }
 
-            /*
-             * Apply GPS time if locked.  This keeps the relay's clock
-             * continuously disciplined by the PPS edge in both STANDALONE
-             * and SYNCED modes.  In SYNCED mode the GPS sample and the
-             * gateway beacon both feed time_sync; whichever is from a lower
-             * stratum source wins via time_sync_should_accept().
-             */
 #if (MY_CAPABILITY & EMESH_NODE_FLAG_GPS)
-            gps_pps_apply_to_sync(&g_gps, &g_time_sync, now_ms);
+        /* Keep the clock disciplined by the PPS edge when GPS is locked. */
+        gps_pps_apply_to_sync(&g_gps, &g_time_sync, now_ms);
 #endif
 
-            /* Receive and dispatch one frame (non-blocking). */
-            (void)try_receive_frame(my_id, now_ms);
-        }
+        /* Receive and dispatch one frame (non-blocking). */
+        (void)try_receive_frame(my_id, HAL_GetTick());
     }
 
     /* Unreachable. */

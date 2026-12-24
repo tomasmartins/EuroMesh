@@ -14,7 +14,7 @@
  *  13–14  op          2   Op code: high byte = class, low byte = command
  *  15     length      1   Payload byte count that follows this header
  *  ────────────────────────────────────────────────────────────────────────
- *  Total: 16 bytes.  Max payload: 240 bytes (256-byte SX1276 FIFO − header).
+ *  Total: 16 bytes.  Max payload: 239 bytes (LoRa frame max 255 − header).
  */
 
 #ifndef EMESH_FRAME_H
@@ -41,7 +41,7 @@ typedef struct {
 
 #define EMESH_FRAME_HEADER_SIZE       16U   /* fixed header size in bytes      */
 #define EMESH_FRAME_FIFO_SIZE        256U   /* SX1276 FIFO size in bytes       */
-#define EMESH_FRAME_MAX_PAYLOAD      240U   /* FIFO_SIZE − HEADER_SIZE         */
+#define EMESH_FRAME_MAX_PAYLOAD      239U   /* LoRa frame max 255 − header     */
 #define EMESH_FRAME_DEFAULT_TTL        7U   /* default hop limit               */
 
 /* ── flags byte ─────────────────────────────────────────────────────────── */
