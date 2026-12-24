@@ -26,6 +26,8 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <XPowersLib.h>
+#include <Preferences.h>
+#include "ui.h"
 
 // ── Display pins ──────────────────────────────────────────────────────────
 #define TFT_SCLK   18
@@ -86,23 +88,16 @@ static constexpr uint32_t TX_INTERVAL_S = 30U;
 #define TELEM_FLAG_CHARGING     0x02U
 #define TELEM_FLAG_TEMP         0x04U
 
-// ── RGB565 palette ────────────────────────────────────────────────────────
-#define CLR_BG      0x0010U   // very dark blue
-#define CLR_HEADER  0x0338U   // dark teal
-#define CLR_TX_HDR  0x3800U   // dark amber (TX bar)
-#define CLR_TEXT    0xFFFFU
-#define CLR_DIM     0x8410U
-#define CLR_GREEN   0x07E0U
-#define CLR_ORANGE  0xFD20U
-#define CLR_RED     0xF800U
-#define CLR_CYAN    0x07FFU
-#define CLR_YELLOW  0xFFE0U
+static constexpr uint8_t BL_CHANNEL = 0;
+
+static void publishUi();
 
 // ── Hardware objects ──────────────────────────────────────────────────────
 SPIClass         loraSPI(HSPI);
 SX1262           radio = new Module(LORA_NSS, LORA_DIO1, LORA_RST, LORA_BUSY, loraSPI);
 Adafruit_ST7789  tft(&SPI, TFT_CS, TFT_DC, /*rst=*/-1);
 XPowersAXP2101   pmu;
+Preferences      prefs;
 TwoWire          touchWire = TwoWire(1);
 bool             pmuOk = false;
 
@@ -124,7 +119,7 @@ static uint32_t txCount       = 0;
 static uint16_t rxSeq         = 0;  // seq of last received beacon
 static uint8_t  lowBattHits   = 0;  // debounce for low-battery sleep
 static bool     subscribed    = false;
-static uint32_t lastTouchMs   = 0;
+static bool     vibrationOn   = true;
 static bool     hapticOk      = false;
 static bool     touchOk       = false;
 static volatile bool txDoneFlag = false;
@@ -134,12 +129,6 @@ struct TouchPoint {
     uint16_t x;
     uint16_t y;
 };
-
-struct Rect {
-    int16_t x, y, w, h;
-};
-
-static constexpr Rect SUBSCRIBE_BTN = {170, 214, 64, 22};
 
 struct BeaconInfo {
     uint32_t src_id;
@@ -172,155 +161,6 @@ static inline void put_u32le(uint8_t *b, uint32_t v) {
     b[2]=(uint8_t)(v>>16); b[3]=(uint8_t)(v>>24);
 }
 
-// ── Display ───────────────────────────────────────────────────────────────
-static void drawHeader() {
-    tft.fillRect(0, 0, 240, 30, CLR_HEADER);
-    tft.setTextSize(1); tft.setTextColor(CLR_TEXT);
-    if (utcBaseMs > 0) {
-        uint64_t nowUtcMs = utcBaseMs + (uint64_t)(millis() - milliBase);
-        time_t   t        = (time_t)(nowUtcMs / 1000ULL);
-        struct tm *tm_utc = gmtime(&t);
-        char timeBuf[24];
-        snprintf(timeBuf, sizeof(timeBuf), "%04d-%02d-%02d %02d:%02d:%02d",
-                 tm_utc->tm_year + 1900, tm_utc->tm_mon + 1, tm_utc->tm_mday,
-                 tm_utc->tm_hour, tm_utc->tm_min, tm_utc->tm_sec);
-        tft.setCursor(6, 3); tft.print(timeBuf);
-        char idBuf[12];
-        snprintf(idBuf, sizeof(idBuf), "Node #%04X", (unsigned)(NODE_ID & 0xFFFFu));
-        tft.setCursor(6, 17); tft.print(idBuf);
-    } else {
-        tft.setCursor(6, 10); tft.print("EuroMesh Node (no UTC)");
-    }
-
-    if (!pmuOk) return;
-    bool    chg  = pmu.isCharging();
-    float   batV = pmu.getBattVoltage() / 1000.0f;
-    bool criticalLow = batV < 3.0f;
-    uint16_t col = (chg && !criticalLow) ? CLR_CYAN
-                 : (batV > 3.9f ? CLR_GREEN
-                 : (batV > 3.5f ? CLR_ORANGE : CLR_RED));
-    char buf[10];
-    snprintf(buf, sizeof(buf), (chg && !criticalLow) ? "CHG" : "%.2fV", batV);
-    tft.setTextColor(col);
-    tft.setCursor(240 - (int16_t)(strlen(buf)*6) - 4, 10);
-    tft.print(buf);
-}
-
-static void drawStatus() {
-    tft.fillRect(0, 31, 240, 180, CLR_BG);
-
-    if (!beaconSeen) {
-        tft.setTextSize(2); tft.setTextColor(CLR_DIM);
-        tft.setCursor(16, 85); tft.print("Listening...");
-        tft.setTextSize(1); tft.setTextColor(CLR_DIM);
-        tft.setCursor(20, 113); tft.print("869.525 MHz SF7 BW125");
-        return;
-    }
-
-    const BeaconInfo &b = last;
-    char buf[32];
-    int16_t y = 38;
-
-    // Source GW
-    tft.setTextSize(1); tft.setTextColor(CLR_DIM, CLR_BG);
-    tft.setCursor(4, y); tft.print("GW");
-    tft.setTextSize(2); tft.setTextColor(CLR_TEXT, CLR_BG);
-    snprintf(buf, sizeof(buf), "0x%08X", (unsigned)b.src_id);
-    tft.setCursor(24, y); tft.print(buf);
-    y += 22;
-
-    // RSSI / SNR
-    uint16_t rssiCol = b.rssi > -90.0f ? CLR_GREEN
-                     : b.rssi > -110.0f ? CLR_ORANGE : CLR_RED;
-    tft.setTextSize(1); tft.setTextColor(CLR_DIM, CLR_BG);
-    tft.setCursor(4, y); tft.print("RSSI");
-    tft.setTextSize(2); tft.setTextColor(rssiCol, CLR_BG);
-    snprintf(buf, sizeof(buf), "%+.0fdBm", b.rssi);
-    tft.setCursor(40, y); tft.print(buf);
-    tft.setTextSize(1); tft.setTextColor(CLR_DIM, CLR_BG);
-    tft.setCursor(152, y); tft.print("SNR");
-    tft.setTextSize(2); tft.setTextColor(CLR_TEXT, CLR_BG);
-    snprintf(buf, sizeof(buf), "%.1f", b.snr);
-    tft.setCursor(177, y); tft.print(buf);
-    y += 22;
-
-    // Stratum
-    tft.setTextSize(1); tft.setTextColor(CLR_DIM, CLR_BG);
-    tft.setCursor(4, y); tft.print("Stratum");
-    tft.setTextSize(2);
-    tft.setTextColor(b.stratum == 0 ? CLR_GREEN : CLR_TEXT, CLR_BG);
-    if (b.stratum == 255) snprintf(buf, sizeof(buf), "?");
-    else snprintf(buf, sizeof(buf), "%u%s", b.stratum, b.stratum==0?" GPS":"");
-    tft.setCursor(70, y); tft.print(buf);
-    y += 22;
-
-    // UTC — shown in milliseconds
-    tft.setTextSize(1); tft.setTextColor(CLR_DIM, CLR_BG);
-    tft.setCursor(4, y); tft.print("UTC ms");
-    tft.setTextSize(2);
-    if (b.utc_ms > 0) {
-        // Print as 13-digit ms epoch, split across two lines if needed
-        snprintf(buf, sizeof(buf), "%llu", (unsigned long long)b.utc_ms);
-        tft.setTextColor(CLR_TEXT, CLR_BG);
-    } else {
-        snprintf(buf, sizeof(buf), "no sync");
-        tft.setTextColor(CLR_DIM, CLR_BG);
-    }
-    tft.setCursor(62, y); tft.print(buf);
-    y += 22;
-
-    // Reg window + telem
-    tft.setTextSize(1); tft.setTextColor(CLR_DIM, CLR_BG);
-    tft.setCursor(4, y); tft.print("Reg");
-    tft.setTextSize(2);
-    tft.setTextColor(b.reg_open ? CLR_GREEN : CLR_DIM, CLR_BG);
-    tft.setCursor(34, y); tft.print(b.reg_open ? "OPEN" : "closed");
-    if (b.has_telem) {
-        tft.setTextSize(2); tft.setTextColor(CLR_TEXT, CLR_BG);
-        snprintf(buf, sizeof(buf), "  Up %uh%02um", b.uptime_s/3600,
-                 (b.uptime_s%3600)/60);
-        tft.setCursor(34 + (b.reg_open ? 48 : 72), y); tft.print(buf);
-    }
-    y += 22;
-
-    // RX seq + age footer
-    tft.setTextSize(1); tft.setTextColor(CLR_DIM, CLR_BG);
-    uint32_t age = (millis() - lastBeaconMs) / 1000u;
-    snprintf(buf, sizeof(buf), "RX seq#%u  %us ago", rxSeq, age);
-    tft.setCursor(4, y); tft.print(buf);
-}
-
-static void drawTxBar() {
-    // Bottom 30 px: TX status bar
-    tft.fillRect(0, 210, 240, 30, CLR_TX_HDR);
-    tft.setTextSize(1); tft.setTextColor(CLR_YELLOW, CLR_TX_HDR);
-    char buf[42];
-    uint32_t age = txCount > 0 ? (millis() - lastTxMs)/1000u : 0;
-    if (!subscribed) {
-        snprintf(buf, sizeof(buf), "TX LOCKED");
-    } else if (txCount == 0) {
-        snprintf(buf, sizeof(buf), "TX: waiting (in %us)",
-                 TX_INTERVAL_S - (millis()/1000u % TX_INTERVAL_S));
-    } else {
-        snprintf(buf, sizeof(buf), "TX seq#%u  %us ago  (total %u)",
-                 txSeq, age, (unsigned)txCount);
-    }
-    tft.setCursor(4, 218); tft.print(buf);
-
-    // Touch button shown only while unsubscribed
-    if (!subscribed) {
-        tft.drawRoundRect(SUBSCRIBE_BTN.x, SUBSCRIBE_BTN.y,
-                          SUBSCRIBE_BTN.w, SUBSCRIBE_BTN.h, 4, CLR_GREEN);
-        tft.setTextColor(CLR_GREEN, CLR_TX_HDR);
-        tft.setCursor(SUBSCRIBE_BTN.x + 15, SUBSCRIBE_BTN.y + 7);
-        tft.print("JOIN");
-    }
-}
-
-static bool insideRect(uint16_t x, uint16_t y, const Rect &r) {
-    return (x >= (uint16_t)r.x) && (x < (uint16_t)(r.x + r.w)) &&
-           (y >= (uint16_t)r.y) && (y < (uint16_t)(r.y + r.h));
-}
 
 static bool i2cPing(TwoWire &bus, uint8_t addr) {
     bus.beginTransmission(addr);
@@ -359,7 +199,7 @@ static bool initDrv2605() {
 }
 
 static void hapticPulse() {
-    if (!hapticOk) return;
+    if (!hapticOk || !vibrationOn) return;
     // GO register: 1 starts playback of configured waveform.
     i2cWriteReg(Wire, DRV2605_I2C_ADDR, 0x0C, 0x01);
 }
@@ -536,7 +376,32 @@ static void sendTelemetryPacket() {
         (void)recoverRadio("TX error");
     }
 
-    drawTxBar();
+}
+
+// ── UI hooks ──────────────────────────────────────────────────────────────
+static bool hookReadTouch(uint16_t &x, uint16_t &y) {
+    if (!touchOk) return false;
+    TouchPoint tp = readTouchPoint();
+    x = tp.x;
+    y = tp.y;
+    return tp.pressed;
+}
+
+static void hookBacklight(uint8_t pct) {
+    ledcWrite(BL_CHANNEL, (uint32_t)pct * 255U / 100U);
+}
+
+static void hookSetJoined(bool joined) {
+    subscribed = joined;
+    lastTxMs = millis();   // first send one full interval after joining
+    Serial.printf("[TX] %s the network\n", joined ? "Joined" : "Left");
+}
+
+static void hookSaveSettings(const UiSettings &s) {
+    vibrationOn = s.vibration;
+    prefs.putUChar("off", s.screenOffS);
+    prefs.putUChar("bright", s.brightnessPct);
+    prefs.putBool("vib", s.vibration);
 }
 
 // ── Process a received packet ─────────────────────────────────────────────
@@ -616,15 +481,14 @@ static void handlePacket() {
         Serial.printf("         txPwr=%ddBm  nodes=%u  uptime=%us\n",
                       (int)b.tx_power, b.node_count, b.uptime_s);
 
-    drawHeader();
-    drawStatus();
-    drawTxBar();
+    publishUi();
 }
 
 // ─────────────────────────────────────────────────────────────────────────
 
 void setup() {
     Serial.begin(115200);
+    Serial.setTxTimeoutMs(0);   // never stall when no serial monitor is attached
     delay(1500);
 
     // Node ID from ESP32-S3 eFuse MAC
@@ -633,23 +497,17 @@ void setup() {
         NODE_ID = (uint32_t)(mac ^ (mac >> 32));
     }
 
-    // Backlight
-    pinMode(TFT_BL, OUTPUT);
-    digitalWrite(TFT_BL, HIGH);
+    // Backlight (PWM for the brightness setting; off until the UI starts)
+    ledcSetup(BL_CHANNEL, 5000, 8);
+    ledcAttachPin(TFT_BL, BL_CHANNEL);
+    ledcWrite(BL_CHANNEL, 0);
 
     // Display (FSPI / SPI2)
     SPI.begin(TFT_SCLK, /*miso=*/-1, TFT_MOSI, TFT_CS);
     tft.init(240, 240);
     tft.setRotation(2);
     tft.setSPISpeed(40000000);
-    tft.fillScreen(CLR_BG);
-    tft.setTextSize(2); tft.setTextColor(CLR_TEXT);
-    tft.setCursor(20, 90);  tft.print("EuroMesh Node");
-    tft.setTextSize(1); tft.setTextColor(CLR_DIM);
-    tft.setCursor(48, 118); tft.print("Initialising...");
-    tft.setTextSize(1); tft.setTextColor(CLR_CYAN);
-    char idbuf[20]; snprintf(idbuf, sizeof(idbuf), "ID 0x%08X", (unsigned)NODE_ID);
-    tft.setCursor(56, 134); tft.print(idbuf);
+    tft.fillScreen(0x0000);
 
     // Disable WiFi and BT — not needed, saves ~80 mA
     WiFi.mode(WIFI_OFF);
@@ -682,6 +540,17 @@ void setup() {
     Serial.printf("[HAPTIC] DRV2605 %s (0x%02X)\n",
                   hapticOk ? "OK" : "init failed", DRV2605_I2C_ADDR);
 
+    // UI (needs the PMU rails and the touch controller)
+    prefs.begin("euromesh", false);
+    UiSettings settings;
+    settings.screenOffS    = prefs.getUChar("off", 10);
+    settings.brightnessPct = prefs.getUChar("bright", 60);
+    settings.vibration     = prefs.getBool("vib", true);
+    vibrationOn = settings.vibration;
+    uiBegin(tft, {hookReadTouch, hookBacklight, hapticPulse, hookSetJoined, hookSaveSettings},
+            settings);
+    uiLoop();
+
     // LoRa (HSPI / SPI3)
     loraSPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_NSS);
     pinMode(LORA_DIO1, INPUT);
@@ -691,16 +560,9 @@ void setup() {
     int16_t err = radio.begin(FREQ_MHZ, BW_KHZ, SF, CR, SYNC_WORD,
                               TX_POWER_DBM, PREAMBLE_SYMS, TCXO_V);
     if (err != RADIOLIB_ERR_NONE) {
-        Serial.printf("FAILED (code %d)\n", err);
-        tft.fillScreen(CLR_BG);
-        tft.setTextSize(2); tft.setTextColor(CLR_RED);
-        tft.setCursor(30, 90);  tft.print("LoRa INIT");
-        tft.setCursor(50, 118); tft.print("FAILED");
-        tft.setTextSize(1); tft.setTextColor(CLR_DIM);
-        char b[20]; snprintf(b, sizeof(b), "code %d", err);
-        tft.setCursor(72, 150); tft.print(b);
-        tft.setCursor(10, 168); tft.print("Try TCXO_V = 1.6 or 0.0");
-        while (true) delay(1000);
+        Serial.printf("FAILED (code %d) - try TCXO_V = 1.6 or 0.0\n", err);
+        uiShowRadioError(err);
+        while (true) { uiLoop(); delay(5); }
     }
     Serial.println("OK");
     // Match LilyGo reference examples for SX1262 stability on T-Watch-S3.
@@ -723,44 +585,58 @@ void setup() {
     Serial.printf("[Radio] %.3f MHz  SF%d  BW%.0f kHz  CR4/%d  SW=0x%02X\n",
                   FREQ_MHZ, SF, BW_KHZ, CR, SYNC_WORD);
     Serial.printf("[TX] Will send DATA every %u s\n", TX_INTERVAL_S);
-    Serial.println("[TX] Subscription disabled on boot. Tap JOIN on touchscreen.");
+    Serial.println("[TX] Not joined on boot. Join from the Signal screen.");
 
     radio.invertIQ(false);  // non-inverted — matches gateway
     startReceiveSafe();
 
-    // Full initial display
-    tft.fillScreen(CLR_BG);
-    drawHeader();
-    drawStatus();
-    drawTxBar();
+    publishUi();
     Serial.println("[EuroMeshNode] Running.");
+}
+
+// ── Glue between the radio state and the UI ───────────────────────────────
+static constexpr uint32_t LINK_TIMEOUT_MS = 150000U;  // 2.5 beacon periods (60 s)
+
+static int  batteryPct = -1;
+static bool charging   = false;
+
+static void publishUi() {
+    uint32_t now = millis();
+    UiModel m = {};
+    m.beaconSeen  = beaconSeen;
+    m.linked      = beaconSeen && (now - lastBeaconMs) < LINK_TIMEOUT_MS
+                    && radioMode != RadioMode::SLEEP;
+    m.radioAsleep = radioMode == RadioMode::SLEEP;
+    m.rssi        = last.rssi;
+    m.snr         = last.snr;
+    m.stratum     = last.stratum;
+    m.gatewayId   = last.src_id;
+    m.beaconAgeS  = (now - lastBeaconMs) / 1000U;
+    m.utc         = utcBaseMs > 0 ? (time_t)((utcBaseMs + (now - milliBase)) / 1000ULL) : 0;
+    m.batteryPct  = batteryPct;
+    m.charging    = charging;
+    m.joined      = subscribed;
+    uint32_t since = (now - lastTxMs) / 1000U;
+    m.nextSendS   = since < TX_INTERVAL_S ? TX_INTERVAL_S - since : 0;
+    m.sentCount   = txCount;
+    m.nodeId      = NODE_ID;
+    uiUpdate(m);
 }
 
 // ── Periodic refresh timers ───────────────────────────────────────────────
 static uint32_t lastPmuMs = 0;
-static uint32_t lastAgeMs = 0;
+static uint32_t lastUiMs  = 0;
 
 void loop() {
     uint32_t now = millis();
 
-    // ── Touchscreen JOIN button ─────────────────────────────────────────
-    if (!subscribed && touchOk && (now - lastTouchMs) > 60u) {
-        lastTouchMs = now;
-        TouchPoint tp = readTouchPoint();
-        if (tp.pressed && insideRect(tp.x, tp.y, SUBSCRIBE_BTN)) {
-            subscribed = true;
-            lastTxMs = now;  // start interval countdown from subscription time
-            Serial.printf("[TX] Subscribed via touch @ (%u,%u): periodic TX enabled.\n",
-                          tp.x, tp.y);
-            hapticPulse();
-            drawTxBar();
-        }
-    }
+    uiLoop();   // touch, drawing and screen timeout
 
-    // ── PMU header refresh every 5 s ─────────────────────────────────────
-    if (pmuOk && (now - lastPmuMs > 5000u)) {
-        lastPmuMs = now;
-        drawHeader();
+    // ── PMU poll every 5 s ───────────────────────────────────────────────
+    if (pmuOk && (lastPmuMs == 0 || now - lastPmuMs > 5000u)) {
+        lastPmuMs  = now;
+        batteryPct = pmu.getBatteryPercent();
+        charging   = pmu.isCharging();
 
         // ── Low-battery radio power save ─────────────────────────────────
         float batV = pmu.getBattVoltage() / 1000.0f;
@@ -782,20 +658,10 @@ void loop() {
         }
     }
 
-    // ── Age fields refresh every 1 s ─────────────────────────────────────
-    if (now - lastAgeMs > 1000u) {
-        lastAgeMs = now;
-        if (beaconSeen) {
-            // Redraw just the age line in the status area
-            tft.fillRect(0, 190, 240, 18, CLR_BG);
-            tft.setTextSize(1); tft.setTextColor(CLR_DIM, CLR_BG);
-            char buf[40];
-            uint32_t age = (now - lastBeaconMs) / 1000u;
-            uint16_t seq = rxSeq;
-            snprintf(buf, sizeof(buf), "RX seq#%u  %us ago", seq, age);
-            tft.setCursor(4, 190); tft.print(buf);
-        }
-        drawTxBar();
+    // ── UI values refresh ────────────────────────────────────────────────
+    if (now - lastUiMs >= 250u) {
+        lastUiMs = now;
+        publishUi();
     }
 
     // ── Periodic TX ──────────────────────────────────────────────────────
@@ -812,4 +678,6 @@ void loop() {
             (void)recoverRadio("startReceive after RX");
         }
     }
+
+    delay(2);
 }
